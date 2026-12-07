@@ -101,16 +101,23 @@ open SwLink.app
 
 图形界面之外还提供一个命令行工具,共用同一套 USB 协议,适合脚本/批量操作:
 
-**免编译直接用**(macOS x86_64,已内置 libusb,Gatekeeper 首次运行需放行):
+**免编译直接用**(已内置 libusb,Gatekeeper 首次运行需放行):
 
 ```sh
+# Apple Silicon(arm64,无需 Rosetta)
+curl -LO https://raw.githubusercontent.com/xbw12138/SwitchTools/main/dist/swlink-cli-macos-arm64.zip
+unzip swlink-cli-macos-arm64.zip -d swlink-cli
+xattr -dr com.apple.quarantine swlink-cli
+./swlink-cli/cli/swlink-cli ls /switch
+
+# Intel(x86_64;Apple Silicon 上跑需已安装 Rosetta)
 curl -LO https://raw.githubusercontent.com/xbw12138/SwitchTools/main/dist/swlink-cli-macos-x64.zip
 unzip swlink-cli-macos-x64.zip -d swlink-cli
 xattr -dr com.apple.quarantine swlink-cli
-./swlink-cli/swlink-cli ls /switch
+./swlink-cli/cli/swlink-cli ls /switch
 ```
 
-两个文件必须放在同一目录(`swlink-cli` 通过 `@executable_path` 找 `libusb-1.0.0.dylib`)。Apple Silicon 上需已安装 Rosetta。
+两个文件必须放在同一目录(`swlink-cli` 通过 `@executable_path` 找 `libusb-1.0.0.dylib`)。
 
 **从源码构建**:
 
