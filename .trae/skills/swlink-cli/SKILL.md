@@ -1,11 +1,11 @@
 ---
 name: swlink-cli
-description: 通过 USB 读写 Switch SD 卡的命令行工具 swlink-cli 的使用教程，含设备端安装（商店一键装或手动装 sysmodule）、上传下载、目录递归传输、NRO 推送、Wi-Fi 串流与 USB 排障。当需要命令行批量操作 Switch SD 卡文件、推送 NRO、安装 SwLink sysmodule 或排查 16C0:27DA 连接问题时使用。
+description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlink-cli 的使用教程，含设备端安装（商店一键装或手动装 sysmodule）、上传下载、目录递归传输、NRO 推送、Wi-Fi 串流与 USB 排障。当需要命令行批量操作 Switch SD 卡文件、推送 NRO、安装 SwLink sysmodule 或排查 16C0:27DA 连接问题时使用。
 ---
 
 # swlink-cli 使用教程
 
-`swlink-cli` 与 SwLink.app 共用同一套 USB 协议，直接读写 Switch 的 SD 卡，无需局域网、无需进入 hbmenu。
+`swlink-cli` 与 SwLink.app 共用同一套字节协议，默认通过 USB 读写 Switch 的 SD 卡，也可以加 `--host <IP>` 走局域网文件通道（TCP 12347），无需进入 hbmenu。
 
 配套资源（与本文件同目录；仓库内位于 `skills/swlink-cli/`）：
 
@@ -37,7 +37,8 @@ system_profiler SPUSBDataType | grep -A6 SwLink
   Switch 与 Mac 需在同一局域网，推荐 5GHz
 - **Wi-Fi 文件**：1.2.0 起设备端多监听一个 TCP `12347`，App 的文件页会按需另开连接，
   与串流互不干扰；大文件仍建议插 USB
-- **CLI 只走 USB**：`swlink-cli` 没有 `--wifi` 参数，SD 卡读写必须插线
+- **CLI 支持两种传输**：默认走 USB；加 `--host <IP>` 走局域网文件通道（TCP `12347`），
+  例如 `swlink-cli --host 192.168.31.164 ls /switch`；文件端口可用 `--port` 覆盖
 - 串流会话与文件接口互不阻塞，但同一个 USB 设备不能被 App 和 CLI 同时占用
 
 ## 构建
@@ -53,7 +54,7 @@ cmake --build build -j4          # 产物: mac/build/swlink-cli
 ## 命令
 
 ```sh
-./mac/build/swlink-cli <命令> [参数]
+./mac/build/swlink-cli [--host <IP>] [--port <文件端口>] <命令> [参数]
 ```
 
 | 命令 | 说明 |
@@ -84,6 +85,10 @@ cmake --build build -j4          # 产物: mac/build/swlink-cli
 # 看容量和目录
 ./mac/build/swlink-cli df
 ./mac/build/swlink-cli ls /switch
+
+# 局域网操作(不插线,设备需已部署 1.2.0+ sysmodule)
+./mac/build/swlink-cli --host 192.168.31.164 df
+./mac/build/swlink-cli --host 192.168.31.164 ls /switch
 
 # 推送一个 NRO(之后在 Switch 上打开 hbmenu 即可看到)
 ./mac/build/swlink-cli nro ./hbmenu.nro

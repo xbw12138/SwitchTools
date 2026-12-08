@@ -1,14 +1,17 @@
 /*
  * cli.cpp
- * SwLink 命令行工具:通过 USB 操作 Switch SD 卡(列目录/上传/下载/NRO 推送)
+ * SwLink 命令行工具:通过 USB 或局域网操作 Switch SD 卡(列目录/上传/下载/NRO 推送)
  *
  * 用法见 usage()。路径以 / 开头表示 SD 卡根;本地目录上传/远端目录下载均递归。
  */
 #include "usb_link.hpp"
+#include "net_link.hpp"
 #include "file_client.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -18,7 +21,11 @@
 static void usage()
 {
     printf(
-        "用法: swlink-cli <命令> [参数]\n"
+        "用法: swlink-cli [全局选项] <命令> [参数]\n"
+        "\n"
+        "全局选项(放在命令前):\n"
+        "  --host <IP>                  通过局域网连接(不填则走 USB)\n"
+        "  --port <端口>                文件通道端口,默认 12347\n"
         "\n"
         "  ls    [路径]                 列出 SD 卡目录(默认 /)\n"
         "  get   <远端> <本地>          下载文件;远端为目录时递归下载到本地目录\n"
@@ -33,7 +40,8 @@ static void usage()
         "  swlink-cli ls /switch\n"
         "  swlink-cli nro ./hbmenu.nro\n"
         "  swlink-cli put ./payload /switch\n"
-        "  swlink-cli get /switch/logs ./logs\n");
+        "  swlink-cli get /switch/logs ./logs\n"
+        "  swlink-cli --host 192.168.31.164 ls /switch\n");
 }
 
 /* 统一成设备端要求的格式:以 / 开头,根目录为 "/" */
@@ -207,6 +215,35 @@ static bool downloadPath(FileClient& files, const std::string& remote, const std
 
 int main(int argc, char** argv)
 {
+    std::string host;
+    uint16_t filePort = 0;
+    std::vector<char*> args;
+    args.push_back(argv[0]);
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--host" || a == "-H") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--host 需要 IP 地址\n");
+                return 1;
+            }
+            host = argv[++i];
+        } else if (a.rfind("--host=", 0) == 0) {
+            host = a.substr(7);
+        } else if (a == "--port" || a == "-P") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--port 需要端口号\n");
+                return 1;
+            }
+            filePort = (uint16_t)atoi(argv[++i]);
+        } else if (a.rfind("--port=", 0) == 0) {
+            filePort = (uint16_t)atoi(a.c_str() + 7);
+        } else {
+            args.push_back(argv[i]);
+        }
+    }
+    argc = (int)args.size();
+    argv = args.data();
+
     if (argc < 2) {
         usage();
         return 1;
@@ -218,11 +255,23 @@ int main(int argc, char** argv)
         return 0;
     }
 
-    UsbLink link;
-    if (!link.open()) {
-        fprintf(stderr, "连接 Switch 失败: %s\n", link.lastError());
-        return 1;
+    std::unique_ptr<Link> linkHolder;
+    if (!host.empty()) {
+        auto net = std::make_unique<NetLink>();
+        net->setEndpoint(host, 12345); /* 串流端口不参与文件操作,仅记录 IP */
+        if (filePort) net->setFilePort(filePort);
+        printf("通过局域网连接 %s 的文件通道(端口 %u)\n",
+               host.c_str(), (unsigned)(filePort ? filePort : 12347));
+        linkHolder = std::move(net);
+    } else {
+        auto usb = std::make_unique<UsbLink>();
+        if (!usb->open()) {
+            fprintf(stderr, "连接 Switch 失败: %s\n", usb->lastError());
+            return 1;
+        }
+        linkHolder = std::move(usb);
     }
+    Link& link = *linkHolder;
     /*
      * 不握手:文件接口由设备端独立线程服务,与串流会话无关。
      * 握手反而会把设备置为"已连接",客户端退出后设备无从感知(没有视频可写),

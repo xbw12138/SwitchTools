@@ -59,10 +59,11 @@ target_link_libraries(swlink PRIVATE
     ${AVUTIL_LIBRARIES}
 )
 
-# ---- 命令行工具:通过 USB 操作 SD 卡(含 NRO 推送) ----
+# ---- 命令行工具:通过 USB/局域网操作 SD 卡(含 NRO 推送) ----
 add_executable(swlink-cli
     src/cli.cpp
     src/usb_link.cpp
+    src/net_link.cpp
     src/file_client.cpp
 )
 
