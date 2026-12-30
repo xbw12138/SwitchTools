@@ -1,24 +1,28 @@
 ---
 name: swlink-cli
-description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlink-cli 的使用教程，含设备端安装（商店一键装或手动装 sysmodule）、上传下载、目录递归传输、NRO 推送、Wi-Fi 串流与 USB 排障。当需要命令行批量操作 Switch SD 卡文件、推送 NRO、安装 SwLink sysmodule 或排查 16C0:27DA 连接问题时使用。
+description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlink-cli 的使用教程，含设备端安装（商店一键装或手动装 sysmodule）、上传下载、目录递归传输、NRO 推送、按键注入自动化、NRO 自动启动、Wi-Fi 串流与 USB 排障。当需要命令行批量操作 Switch SD 卡文件、推送 NRO、脚本驱动 Switch 界面（按键注入/自动启动）、安装 SwLink sysmodule 或排查 16C0:27DA 连接问题时使用。
 ---
 
 # swlink-cli 使用教程
 
 `swlink-cli` 与 SwLink.app 共用同一套字节协议，默认通过 USB 读写 Switch 的 SD 卡，也可以加 `--host <IP>` 走局域网文件通道（TCP 12347），无需进入 hbmenu。
 
+除了文件传输，1.5.0 起还能**注入按键**与**启动 NRO**，这两项是 Switch 应用自动化测试的基础。
+
 配套资源（与本文件同目录；仓库内位于 `skills/swlink-cli/`）：
 
 - `scripts/smoke-test.sh` — 一键冒烟测试
+- `scripts/keys-test.sh` — 24 个按键注入验证
 - `references/protocol.md` — USB 文件协议与固件实现约束
 - `references/troubleshooting.md` — 完整排障手册
+- `references/automation.md` — 按键注入与系统键的能力边界
 
 ## 前置条件
 
 1. 设备端已部署 SwLink sysmodule（title id `00FF0000A53B5A57`，`/atmosphere/contents/00FF0000A53B5A57/exefs.nsp`），且主机已开机
    - 最省事：Switch 上打开 NXMiniApp 容器 → 应用商店 → **SwLink** → 安装 → 重启主机；之后可一键升级
    - 手动装：解压 `dist/swlink-sysmodule-sd.zip` 到 SD 卡根目录（含 `exefs.nsp`、`toolbox.json`、`flags/boot2.flag`）
-   - 当前版本 **1.2.0**：新增局域网 SD 卡文件通道（TCP 12347）；修复 HOS 23.0.1 下 NPDM 被拒加载、锁屏/休眠唤醒后监听线程空转卡死
+   - 当前版本 **1.5.0**：新增 `key` 按键注入（24 键，hiddbg 虚拟手柄）与 `launch` NRO 启动；1.2.0 起支持局域网文件通道；1.1.0 修复 HOS 23.0.1 下 NPDM 被拒加载与休眠唤醒后监听线程空转
 2. USB-C **数据线**直插 Mac 机身口，不经过 hub / 扩展坞 / 显示器
 3. Switch 屏幕亮着、未休眠
 4. **SwLink.app 必须已退出**——USB 接口独占，App 在运行会报 `claim_interface: Access denied`
@@ -51,7 +55,13 @@ cmake --build build -j4          # 产物: mac/build/swlink-cli
 
 只编 CLI 可加 `--target swlink-cli`。项目已内置 imgui 源码，构建不需要联网。
 
-## 命令
+sysmodule 侧改动后需要重新构建并**重启主机**：
+
+```sh
+cd switch && make                # 产物: switch/swlink.nsp
+```
+
+## 文件命令
 
 ```sh
 ./mac/build/swlink-cli [--host <IP>] [--port <文件端口>] <命令> [参数]
@@ -69,6 +79,35 @@ cmake --build build -j4          # 产物: mac/build/swlink-cli
 | `df` | 显示 SD 卡总容量与可用空间 |
 
 退出码 `0` 成功，`1` 失败；进度条输出到 stderr，结果输出到 stdout。
+
+## 自动化命令
+
+| 命令 | 说明 |
+|---|---|
+| `key <按键>[,<按键>…]` | 注入按键到前台应用，逗号可组合（如 `key down,a`） |
+| `launch <本地.nro> [参数]` | 推送 NRO 并请求设备加载，免进 hbmenu |
+
+### 按键名
+
+| 类别 | 按键名 |
+|---|---|
+| 面键 | `a` `b` `x` `y` |
+| 摇杆按压 | `stickl` `stickr` |
+| 肩键扳机 | `l` `r` `zl` `zr` |
+| 系统键 | `plus` `minus` |
+| 方向键 | `left` `up` `right` `down` |
+| 左摇杆伪键 | `stickl-left` `stickl-up` `stickl-right` `stickl-down` |
+| 右摇杆伪键 | `stickr-left` `stickr-up` `stickr-right` `stickr-down` |
+
+**掌机模式下导航要用 `stickl-*`，不要用方向键。** borealis 在掌机模式把
+`HidNpadButton_Up/Down/Left/Right` 映射为 `None`，只认 `Any*` 系列（含摇杆伪键）。
+见 `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp` 的
+`SWITCH_BUTTONS_HALF_MAPPING`。
+
+### 暂不支持
+
+Home、Capture（截图）、锁屏/解锁 —— sysmodule 是 `AppletType_None`，这些系统键
+在 IPC 层拿不到有效会话。详见 `references/automation.md`。
 
 ## 路径规则
 
@@ -101,6 +140,26 @@ cmake --build build -j4          # 产物: mac/build/swlink-cli
 ./mac/build/swlink-cli rm /switch/payload --dir
 ```
 
+### 自动化：驱动界面
+
+```sh
+CLI="./mac/build/swlink-cli --host 192.168.31.164"
+
+# 构建 → 推送 → 启动(免进 hbmenu)
+$CLI launch ./cloud.nro
+
+# 界面导航:下移两项后确认
+$CLI key stickl-down
+$CLI key stickl-down
+$CLI key a
+
+# 组合写法(一次注入多个位)
+$CLI key stickl-down,a
+
+# 拉日志排查
+$CLI get /SwLink.log /tmp/swlink.log
+```
+
 ## 冒烟验证
 
 改了客户端或固件后跑一次：
@@ -111,6 +170,13 @@ bash scripts/smoke-test.sh <cli 路径>
 ```
 
 脚本会依次验证：连接与容量 → 上传 1B/64KB/5MB → 远端尺寸 → 递归下载与校验和比对 → 重命名 → 清理，全部通过时打印 `PASS`。
+
+按键注入验证：
+
+```sh
+bash scripts/keys-test.sh                     # 逐个注入 24 个按键并核对掩码
+bash scripts/keys-test.sh --host 192.168.31.164
+```
 
 手工快速验证：
 
@@ -132,6 +198,8 @@ md5 -q /tmp/t.bin /tmp/t2.bin                              # 两行必须相同
 | `claim_interface: Access denied`、`0xe00002d8` | SwLink.app 仍占用，退出后重试 |
 | `设备错误 3` | 多为远端父路径不存在（文件路径被当目录拼接）；用完整目标路径 |
 | `设备错误 2` | 路径不存在 |
+| `注入失败: 接收响应时连接断开` | 文件线程被卡死（见 automation.md 的 pmshell 案例）；重启主机恢复 |
+| `key` 成功但界面无反应 | 掌机模式方向键被映射为 None，改用 `stickl-*`；或前台应用不是 borealis 系 |
 | 下载得到 0 字节 | 旧固件 `Stat` 对齐填充导致解析错位，升级设备端 nsp |
 | 传输后所有命令都不通 | 端点被打废，拔插 USB 线或重启主机 |
 | 锁屏唤醒后设备消失/连不上 | 唤醒后监听 socket 会失效，设备端 200ms 后自动重建；等 1~2 秒重试，日志出现 `TCP accept 异常 errno` 后跟 `TCP 监听` 即正常 |
@@ -144,4 +212,6 @@ md5 -q /tmp/t.bin /tmp/t2.bin                              # 两行必须相同
 - 设备端文件接口与串流会话独立，CLI **不握手**；握手会把设备标记为"已连接"，客户端退出后设备无从感知，下次可能收不到 HELLO
 - 不要在传输过程中切换页面/退出 App/拔线，半截请求会让端点停滞数秒
 - 删改远端文件前先 `ls` 确认；`rm --dir` 递归删除不可恢复
-- 单块写入上限与 4KB 对齐等固件侧约束见 `skills/swlink-cli/references/protocol.md`
+- 单块写入上限与 4KB 对齐等固件侧约束见 `references/protocol.md`
+- sysmodule 改动必须**重启主机**才生效，回主菜单不够
+- sysmodule 内**禁堆**，日志不要用 `%llu`（会拉进 newlib 的 malloc 路径并卡死文件线程），pid 一律手写十六进制

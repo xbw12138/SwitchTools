@@ -35,8 +35,11 @@ Interrupt（握手/输入）、Stream（视频/音频）、File（文件传输�
 | Mkdir | `SwlinkFt_Mkdir` | 路径 | 无 |
 | Delete | `SwlinkFt_Delete` | 路径（`offset` 1 = 目录递归） | 无 |
 | Rename | `SwlinkFt_Rename` | 旧路径 + 新路径 | 无 |
+| Key | `SwlinkFt_Key` | 无（`offset` = 按键位掩码） | 无 |
+| Exit | `SwlinkFt_Exit` | 无（`offset` = 系统键类型） | 无 |
+| Launch | `SwlinkFt_Launch` | `[u16 len][路径][u16 len][args]` | 无 |
 
-状态码：`1` OK、`2` 路径不存在、`3` IO 错误、`4` 参数错误、`5` 路径过长。
+状态码：`0` OK、`1` IO 错误、`2` 参数错误、`3` 路径不存在、`4` 路径过长、`5` 设备端不支持。
 
 ## 负载格式
 
@@ -69,3 +72,4 @@ Interrupt（握手/输入）、Stream（视频/音频）、File（文件传输�
 - `mac/src/file_client.cpp`：客户端请求封装
 - `mac/src/usb_link.cpp`：libusb 传输层
 - `protocol/swlink_protocol.h`：协议结构定义
+- `references/automation.md`：按键注入机制与系统键能力边界
