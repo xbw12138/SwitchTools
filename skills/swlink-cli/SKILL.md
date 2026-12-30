@@ -133,8 +133,10 @@ $CLI get /emuMMC/SD00/Nintendo/Album/2026/12/31/<文件名>.jpg ./shot.jpg
 
 ### 暂不支持
 
-锁屏/解锁 —— sysmodule 是 `AppletType_None`，这些系统键在 IPC 层拿不到
-有效会话。详见 `references/automation.md`。
+- **坐标触摸 / 鼠标 / 键盘** —— 通道齐备（`hiddbgSetTouchScreenAutoPilotState`
+  等三个 AutoPilot API），但尚未实现。详见 `references/automation.md`
+- **锁屏/解锁** —— sysmodule 是 `AppletType_None`，这些系统键在 IPC 层拿不到
+  有效会话。详见 `references/automation.md`
 
 ## 路径规则
 
