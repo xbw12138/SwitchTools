@@ -104,11 +104,35 @@ cd switch && make                # 产物: switch/swlink.nsp
 
 ### 位语义撞位：bit18/19 一名两用
 
-`stickl-right` 实测触发的是 **Home 主菜单**，`stickl-down` 触发的是 **截图** ——
-这不是 bug。`hiddbg.h` 里有个独立枚举 `HiddbgNpadButton`，只额外定义
-`bit18 = Home`、`bit19 = Capture`；而 `hid.h` 的 `HidNpadButton` 把同两位读作
-左摇杆的右/下伪键。`hiddbgApplyHdlsStateList` 读的是前者，所以系统按
-Home / Capture 响应。两组名字都能用，写哪个纯看意图。
+`hiddbg.h` 里有个独立枚举 `HiddbgNpadButton`，只额外定义 `bit18 = Home`、
+`bit19 = Capture`；而 `hid.h` 的 `HidNpadButton` 把同两位读作左摇杆的右/下伪键。
+两组名字都能用，写哪个纯看意图：
+
+| 位 | 名字 | 真机行为 |
+|---|---|---|
+| bit18 | `home` / `stickl-right` | **只**触发 Home 主菜单 |
+| bit19 | `capture` `shot` / `stickl-down` | **同时**触发截图**和**摇杆下推 |
+
+`stickl-down` 会两件事一起做，这是补上模拟量通道之后的实测结果：`buttons`
+那一位被 `HiddbgNpadButton_Capture` 认作截图，`analog_stick_l.y` 那一路又被
+`padGetStickPos()` 认作摇杆下推，两条通道各自生效。所以：
+
+- 只想截图 → 用 `key capture`（语义更准，行为与 `stickl-down` 相同）
+- 只想下推 → **暂时没有干净的写法**，见下方限制 3
+
+### 三个已知限制
+
+1. **掌机模式下方向键无效。** borealis 在掌机模式把 `HidNpadButton_Up/Down/
+   Left/Right` 映射为 `None`，只认 `Any*` 系列（含摇杆伪键）。导航要用
+   `stickl-left` / `stickl-up`。见
+   `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp`
+   的 `SWITCH_BUTTONS_HALF_MAPPING`。
+2. **`stickr-*` 四位当前无效。** hiddbg 对 `buttons` 做掩码
+   `0xfffffffff00fffff`（9.0.0+），bit20-31 被清零，右摇杆伪键的 **button 侧**
+   落在洞里。但 `analog_stick_r` 不经该掩码，所以模拟量照常写入 ——
+   依赖 axes 的应用可能反而能用。
+3. **`stickl-down` 无法只下推不截图。** bit19 一位两义，注入时两条通道都写。
+   要分开得靠应用侧区分，CLI 层无解。
 
 ### 摇杆为什么要同时写模拟量
 

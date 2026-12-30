@@ -51,8 +51,8 @@ hiddbgApplyHdlsStateList(g_hdlsSession, &list);
 | 方向键 | left up right down | bit12-15 | 掌机模式无效，见下 |
 | 左摇杆伪键 | stickl-left / stickl-up | bit16-17 | 正常 |
 | **bit18** | `home` = `stickl-right` | 0x40000 | 触发 **Home 主菜单** |
-| **bit19** | `capture`/`shot` = `stickl-down` | 0x80000 | 触发 **截图** |
-| 右摇杆伪键 | stickr-{left,up,right,down} | bit20-23 | **无效**，被掩码挡掉 |
+| **bit19** | `capture`/`shot` = `stickl-down` | 0x80000 | **截图 + 摇杆下推**（两条通道都生效） |
+| 右摇杆伪键 | stickr-{left,up,right,down} | bit20-23 | button 侧被掩码挡掉；**模拟量照常写入** |
 
 真机验证：27 项注入全通过，且在 **AnyCloud 内部与系统主菜单均生效** —— 注入是
 全局系统级的，不局限于某个应用。
@@ -86,6 +86,14 @@ static void stickForButtons(u64 buttons, HidAnalogStickState* l, HidAnalogStickS
     /* R 侧同理 */
 }
 ```
+
+**副作用：`stickl-down` 会同时截图和下推。** 补上模拟量后实测，同一个位
+触发两件事 —— `buttons` 那一位被 `HiddbgNpadButton_Capture` 认作截图，
+`analog_stick_l.y` 又被 `padGetStickPos()` 认作摇杆下推，两条通道各自生效。
+`stickl-right`（bit18）没有这个现象，因为 `HiddbgNpadButton_Home` 只有
+button 语义，没有对应的摇杆消费方。
+
+要分开只能靠应用侧区分，CLI 层无解。
 
 **y 轴符号是正的还是负的，第一版写反了。** 依据在 borealis 自己：
 

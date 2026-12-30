@@ -157,14 +157,16 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 ./build/swlink-cli get /emuMMC/SD00/Nintendo/Album/2026/12/31/<名>.jpg ./s.jpg
 ```
 
-**两个必须知道的坑**(详见 [skill 说明](skills/swlink-cli/SKILL.md)):
+**三个必须知道的坑**(详见 [skill 说明](skills/swlink-cli/SKILL.md)):
 
 - **掌机模式下方向键无效**:borealis 把 `HidNpadButton_Up/Down/Left/Right` 映射为
-  `None`,导航要用 `stickl-left` / `stickl-up`。而 `stickr-*` 四位被 hiddbg 的
-  `0xfffffffff00fffff` 掩码挡掉,当前无效
-- **`key` 的 bit18/19 一名两用**:`hiddbg` 把它们读作 Home / Capture,
-  `HidNpadButton` 读作左摇杆右/下。所以 `key stickl-right` 出主菜单、
-  `key stickl-down` 触发截图 —— 不是 bug,是同一位的两种语义
+  `None`,导航要用 `stickl-left` / `stickl-up`
+- **`stickr-*` 的 button 侧无效**:hiddbg 对 `buttons` 做 `0xfffffffff00fffff`
+  掩码,bit20-31 被清零。但 `analog_stick_r` 不经该掩码,模拟量照常写入 ——
+  依赖 axes 的应用可能反而能用
+- **`key stickl-down` 会同时截图和下推**:bit19 一位两义,`buttons` 被读作
+  Capture(截图),`analog_stick_l.y` 被读作摇杆下推,两条通道各自生效。
+  只想截图请用 `key capture`(行为相同,语义更准)
 
 > 三条自动化能力**只有 CLI 入口**,SwLink.app 图形界面没有对应按钮。
 > 完整按键表与验证脚本见 [skills/swlink-cli/](skills/swlink-cli/)。
