@@ -39,7 +39,7 @@ hiddbgApplyHdlsStateList(g_hdlsSession, &list);
 
 ### 覆盖的按键
 
-24 个，位掩码与 libnx `HidNpadButton` **完全一致**（设备端原样透传，不做位映射，
+24 个位，与 libnx `HidNpadButton` **逐位吻合**（设备端原样透传，不做位映射，
 所以 `swlink_protocol.h` 里的枚举顺序不可改动）：
 
 | 类别 | 按键 | 掩码 |
@@ -54,6 +54,43 @@ hiddbgApplyHdlsStateList(g_hdlsSession, &list);
 
 真机验证：24/24 通过，且在 **AnyCloud 内部与系统主菜单均生效** —— 注入是全局
 系统级的，不局限于某个应用。
+
+### 截图键：capture / shot
+
+`key capture`（别名 `key shot`）触发截图，真机验证在 AnyCloud 与系统主菜单都生效。
+
+它复用 **bit19**（`SWLINK_KEY_STICK_L_DOWN`），也就是 `stickl-down` 的语义别名。
+原因是 `HidNpadButton` 枚举里**没有 Capture 位** —— Capture 属于独立的
+`HidCaptureButtonState` 共享内存通道（`hid.h` 的 HidCaptureButton 段），而系统 UI
+读的是组合掩码：
+
+```c
+HidNpadButton_AnyDown = HidNpadButton_Down | HidNpadButton_StickLDown | HidNpadButton_StickRDown
+```
+
+只置 bit19 时被系统认作「有向下输入」，进而触发截图动作。所以这不是巧合，
+而是**组合掩码的位运算结果**：`0x80000 & AnyDown != 0`。
+
+逐个单测排除了其他键：其余 23 个键单独发送均不截图，只有 bit19 稳定触发。
+
+### 截图存放位置
+
+截图落在 **emuMMC 相册**，不是 SD 卡根：
+
+```
+/emuMMC/SD00/Nintendo/Album/<年>/<月>/<日>/<时间戳>-<hash>.jpg
+```
+
+`/Nintendo/Album` 通常为空目录。AnyCloud 内部的 `albumRoots()` 同时扫两个路径，
+所以应用里能看到，但 CLI 必须写完整路径：
+
+```sh
+swlink-cli --host <IP> key capture
+swlink-cli --host <IP> ls /emuMMC/SD00/Nintendo/Album/2026/12/31
+swlink-cli --host <IP> get /emuMMC/SD00/Nintendo/Album/2026/12/31/<文件名>.jpg ./shot.jpg
+```
+
+这条链让「按 Capture → 拉回比对」在自动化测试里成立，不需要人碰 Switch。
 
 ### 掌机模式的陷阱
 
@@ -88,7 +125,7 @@ loader 的 next-load 流程，环境块里没有这个条目。
 
 ## 六种系统键实现全部失败
 
-Home / Capture / 锁屏这三个键，试了六种写法：
+Home / 锁屏这两个键，试了六种写法：
 
 | # | 做法 | 结果 | 原因 |
 |---|---|---|---|

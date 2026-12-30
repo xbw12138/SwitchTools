@@ -41,12 +41,13 @@ static void usage()
         "\n"
         "按键名:key  a b x y l r zl zr plus minus left up right down\n"
         "        stickl stickr stickl-{left,up,right,down} stickr-{left,up,right,down}\n"
+        "        capture shot           截图(stickl-down 的语义别名,同一个位)\n"
         "        组合示例 key down,a = 先下移再确认\n"
         "\n"
         "注意:注入对 AnyCloud 与系统主菜单均已验证生效。掌机模式下\n"
         "        borealis 把方向键映射为 None,导航请用 stickl-* 系列。\n"
         "\n"
-        "暂不支持:Home / Capture / 锁屏解锁 —— sysmodule 无 applet 会话,\n"
+        "暂不支持:Home / 锁屏解锁 —— sysmodule 无 applet 会话,\n"
         "        这些系统键在 IPC 层拿不到有效句柄,需应用侧读控制文件实现。\n"
         "\n"
         "示例:\n"
@@ -80,6 +81,9 @@ static bool parseKey(const std::string& spec, uint64_t& out)
         { "stickr-up", SWLINK_KEY_STICK_R_UP },
         { "stickr-right", SWLINK_KEY_STICK_R_RIGHT },
         { "stickr-down", SWLINK_KEY_STICK_R_DOWN },
+        /* capture 是 stickl-down 的语义别名:同一位(bit19),两个名字 */
+        { "capture", SWLINK_KEY_CAPTURE },
+        { "shot", SWLINK_KEY_CAPTURE },
     };
 
     size_t pos = 0;

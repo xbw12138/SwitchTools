@@ -98,16 +98,28 @@ cd switch && make                # 产物: switch/swlink.nsp
 | 方向键 | `left` `up` `right` `down` |
 | 左摇杆伪键 | `stickl-left` `stickl-up` `stickl-right` `stickl-down` |
 | 右摇杆伪键 | `stickr-left` `stickr-up` `stickr-right` `stickr-down` |
+| **截图** | `capture` `shot`（= `stickl-down`，同一个位的语义别名） |
 
 **掌机模式下导航要用 `stickl-*`，不要用方向键。** borealis 在掌机模式把
 `HidNpadButton_Up/Down/Left/Right` 映射为 `None`，只认 `Any*` 系列（含摇杆伪键）。
 见 `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp` 的
 `SWITCH_BUTTONS_HALF_MAPPING`。
 
+### 截图
+
+```sh
+$CLI key capture                      # 或 key shot / key stickl-down
+$CLI ls /emuMMC/SD00/Nintendo/Album/2026/12/31
+$CLI get /emuMMC/SD00/Nintendo/Album/2026/12/31/<文件名>.jpg ./shot.jpg
+```
+
+截图落在 **emuMMC 相册**而非 SD 卡根（`/Nintendo/Album` 通常为空）。详见
+`references/automation.md`。
+
 ### 暂不支持
 
-Home、Capture（截图）、锁屏/解锁 —— sysmodule 是 `AppletType_None`，这些系统键
-在 IPC 层拿不到有效会话。详见 `references/automation.md`。
+Home、锁屏/解锁 —— sysmodule 是 `AppletType_None`，这些系统键在 IPC 层拿不到
+有效会话。详见 `references/automation.md`。
 
 ## 路径规则
 
@@ -152,6 +164,10 @@ $CLI launch ./cloud.nro
 $CLI key stickl-down
 $CLI key stickl-down
 $CLI key a
+
+# 截图并拉回比对
+$CLI key capture
+$CLI ls /emuMMC/SD00/Nintendo/Album/2026/12/31
 
 # 组合写法(一次注入多个位)
 $CLI key stickl-down,a

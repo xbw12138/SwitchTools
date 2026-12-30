@@ -156,6 +156,11 @@ enum {
     SWLINK_KEY_STICK_R_UP   = 1ULL << 21,
     SWLINK_KEY_STICK_R_RIGHT= 1ULL << 22,
     SWLINK_KEY_STICK_R_DOWN = 1ULL << 23,
+    /* Capture(截图)。HidNpadButton 枚举里没有这一位 —— 它属于独立的
+       HidCaptureButton 共享内存通道。真机验证发现系统 UI 读的是组合掩码
+       AnyDown(= Down|StickLDown|StickRDown),只置 bit19 即被认作"向下输入"
+       并触发截图,故 capture 复用 StickLDown 的位,CLI 另给一个语义别名。 */
+    SWLINK_KEY_CAPTURE      = 1ULL << 19,
 };
 
 /* SwlinkFt_Exit 系统键:五种 sysmodule 实现全部无效(applet 会话缺失、

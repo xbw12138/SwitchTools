@@ -9,22 +9,22 @@ set -uo pipefail
 
 HOST=""
 CLI=""
-for arg in "$@"; do
-    case "$arg" in
-        --host) shift_prev=1 ;;
-        -*)     HOST="$arg" ;;
-        *)      [[ -n "${shift_prev:-}" ]] && { HOST="$arg"; shift_prev=""; } || CLI="$arg" ;;
+LAST_ARG=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --host)
+            HOST="${2:-}"; shift 2 ;;
+        --host=*)
+            HOST="${1#--host=}"; shift ;;
+        -*)
+            shift ;;
+        *)
+            LAST_ARG="$1"; shift ;;
     esac
 done
-[[ -n "${shift_prev:-}" && -z "$HOST" ]] && HOST=""
-
-if [[ -z "$CLI" ]]; then
-    # 取最后一个非 --host 参数
-    for arg in "$@"; do
-        [[ "$arg" == --host* ]] && continue
-        [[ "$arg" == -* ]] && continue
-        CLI="$arg"
-    done
+# 最后一个非选项参数视为 CLI 路径
+if [[ -n "$LAST_ARG" ]]; then
+    CLI="$LAST_ARG"
 fi
 CLI=${CLI:-./mac/build/swlink-cli}
 
@@ -50,6 +50,8 @@ EXPECTED=(
     "stickl-right:0x40000" "stickl-down:0x80000"
     "stickr-left:0x100000" "stickr-up:0x200000"
     "stickr-right:0x400000" "stickr-down:0x800000"
+    # 截图:stickl-down 的语义别名,同一个位
+    "capture:0x80000" "shot:0x80000"
 )
 
 HOST_ARGS=()
@@ -75,7 +77,7 @@ for entry in "${EXPECTED[@]}"; do
 done
 
 echo "=============================="
-echo "通过 $pass / 失败 $fail"
+echo "通过 $pass / 失败 $fail (26 项,含 capture/shot 两个截图别名)"
 
 if [[ "$fail" -gt 0 ]]; then
     echo
@@ -87,6 +89,6 @@ if [[ "$fail" -gt 0 ]]; then
 fi
 
 echo
-echo "PASS: 24 个按键注入全部正确"
+echo "PASS: 26 项按键注入全部正确(24 个按键 + capture/shot 两个截图别名)"
 echo "注意:这只验证 CLI→协议→sysmodule 三段链路;界面是否响应取决于前台应用,"
 echo "      掌机模式下 AnyCloud 只认 stickl-* 而非方向键。"
