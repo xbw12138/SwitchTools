@@ -85,7 +85,7 @@ cd switch && make                # 产物: switch/swlink.nsp
 | 命令 | 说明 |
 |---|---|
 | `key <按键>[,<按键>…]` | 注入按键到前台应用，逗号可组合（如 `key down,a`） |
-| `touch <x> <y>` | 注入坐标点击（屏幕物理像素，如 `touch 640 360`） |
+| `touch <x> <y>` | 注入坐标点击（默认屏幕物理像素；`--norm` 当 0-1 归一化值；`--save <路径>` 点击后拉回截图） |
 | `launch <本地.nro> [参数]` | 推送 NRO 并请求设备加载，免进 hbmenu |
 
 ### 按键名
@@ -131,6 +131,21 @@ $CLI get /emuMMC/SD00/Nintendo/Album/2026/12/31/<文件名>.jpg ./shot.jpg
 
 截图落在 **emuMMC 相册**而非 SD 卡根（`/Nintendo/Album` 通常为空）。详见
 `references/automation.md`。
+
+### 坐标怎么定
+
+相册截图实测 **1280×720**，与 Switch 掌机屏物理分辨率一致；而 borealis 的
+`ORIGINAL_WINDOW_WIDTH/HEIGHT` 也是 1280×720，即 `windowScale == 1`。所以
+**截图像素坐标可直接喂给 `touch`，不需要换算**：
+
+```sh
+$CLI touch 640 360                    # 屏幕正中(像素)
+$CLI touch 0.5 0.5 --norm             # 同一位置(归一化 0-1)
+$CLI touch 640 360 --save ./after.jpg # 点击后把最新截图拉到本地
+```
+
+`--save` 自动取当前日期相册目录下**文件名最大**的 jpg —— 相册名以时间戳开头
+（`2026123102404900-<hash>.jpg`），字典序即时间序，无需 mtime。
 
 ### 暂不支持
 

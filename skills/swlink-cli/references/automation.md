@@ -195,10 +195,27 @@ typedef struct { u64 buttons; } HiddbgSleepButtonAutoPilotState;
 
 ```sh
 swlink-cli --host <IP> touch <x> <y>     # 屏幕像素坐标,如 touch 640 360
+swlink-cli --host <IP> touch 0.5 0.5 --norm    # 归一化 0-1,乘 1280x720
+swlink-cli --host <IP> touch 640 360 --save ./after.jpg
 ```
 
 协议命令位 `SwlinkFt_Touch = 12`，x/y 复用 header 的 `offset`/`size` 两个 u64
 字段（无需 payload）。
+
+### 坐标从哪来：截图与屏幕 1:1
+
+相册截图实测 **1280×720**（`sips -g pixelWidth`），与 Switch 掌机屏物理分辨率
+一致；而 borealis 的 `ORIGINAL_WINDOW_WIDTH/HEIGHT` 也是 1280×720，故
+`windowScale == 1`。**三个坐标系重合**，截图像素坐标可直接喂给 `touch`：
+
+```
+截图 (1280x720) == 屏幕物理像素 (1280x720) == 归一化值 x1280 / y720
+```
+
+这也是 `--norm` 能成立的原因 —— 归一化写法对截图与对 `touch` 都成立，不必区分。
+
+`--save` 取当前日期相册目录下**文件名最大**的 jpg：相册名以时间戳开头
+（`2026123102404900-<hash>.jpg`），字典序即时间序，协议没有 stat 时间戳也不影响。
 
 比 `key` 简单得多 —— 触摸走 `hiddbg` 的 **AutoPilot 单点状态**，一次 IPC 写完，
 不需要 `AttachHdlsWorkBuffer` + `AttachHdlsVirtualDevice` 那套显式挂载：

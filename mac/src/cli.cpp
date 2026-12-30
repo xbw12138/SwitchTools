@@ -39,6 +39,8 @@ static void usage()
         "  df                            显示 SD 卡容量\n"
         "  key   <按键>                 注入按键到前台应用(见下表,可逗号组合)\n"
         "  touch <x> <y>                注入坐标点击(屏幕像素坐标)\n"
+        "        --save <路径>          点击后存一张截图到该路径\n"
+        "        --norm                 把 x/y 当 0-1 归一化值(乘 1280x720)\n"
         "\n"
         "按键名:key  a b x y l r zl zr plus minus left up right down\n"
         "        stickl stickr stickl-{left,up} home capture(= shot = stickl-down)\n"
@@ -116,6 +118,12 @@ static bool parseKey(const std::string& spec, uint64_t& out)
     return any;
 }
 
+/* Switch 掌机屏物理分辨率。相册截图与之 1:1(实测 1280x720),
+   而 borealis 的 ORIGINAL_WINDOW_WIDTH/HEIGHT 也是 1280x720,
+   即 windowScale == 1,故截图像素坐标可直接喂给 touch,无需换算。 */
+#define SWLINK_SCREEN_W 1280
+#define SWLINK_SCREEN_H 720
+
 /* 统一成设备端要求的格式:以 / 开头,根目录为 "/" */
 static std::string normRemote(const std::string& p)
 {
@@ -153,6 +161,31 @@ static std::string joinLocal(const std::string& dir, const std::string& name)
     if (dir.empty()) return name;
     if (dir.back() == '/') return dir + name;
     return dir + "/" + name;
+}
+
+/* 取相册里最新一张 jpg。相册按 年/月/日 分层。
+   截图落在 emuMMC 相册而非 SD 卡根(/Nintendo/Album 通常为空) */
+static std::string latestAlbumJpeg(FileClient& files)
+{
+    char dir[64];
+    time_t now = time(nullptr);
+    struct tm* lt = localtime(&now);
+    snprintf(dir, sizeof(dir), "/emuMMC/SD00/Nintendo/Album/%d/%02d/%02d",
+             lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday);
+
+    std::vector<FtEntry> entries;
+    if (!files.list(dir, entries)) return std::string();
+
+    /* 相册文件名以时间戳开头(如 2026123102404900-<hash>.jpg),
+       故字典序最大者即最新。不依赖 mtime —— 协议没有 stat 时间戳 */
+    std::string best;
+    for (const FtEntry& e : entries) {
+        if (e.type != 2) continue;
+        const size_t n = e.name.size();
+        if (n < 4 || e.name.compare(n - 4, 4, ".jpg") != 0) continue;
+        if (best.empty() || e.name > best) best = e.name;
+    }
+    return best.empty() ? std::string() : joinRemote(dir, best);
 }
 
 static bool localIsDir(const std::string& path)
@@ -289,6 +322,8 @@ int main(int argc, char** argv)
 {
     std::string host;
     uint16_t filePort = 0;
+    std::string saveShot;    /* --save:点击后把截图拉到本地 */
+    bool normCoord = false;  /* --norm:把 x/y 当 0-1 归一化值 */
     std::vector<char*> args;
     args.push_back(argv[0]);
     for (int i = 1; i < argc; ++i) {
@@ -309,6 +344,16 @@ int main(int argc, char** argv)
             filePort = (uint16_t)atoi(argv[++i]);
         } else if (a.rfind("--port=", 0) == 0) {
             filePort = (uint16_t)atoi(a.c_str() + 7);
+        } else if (a == "--save") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--save 需要路径\n");
+                return 1;
+            }
+            saveShot = argv[++i];
+        } else if (a.rfind("--save=", 0) == 0) {
+            saveShot = a.substr(7);
+        } else if (a == "--norm") {
+            normCoord = true;
         } else {
             args.push_back(argv[i]);
         }
@@ -457,12 +502,30 @@ int main(int argc, char** argv)
     } else if (cmd == "touch") {
         if (argc < 4) { usage(); ok = false; }
         else {
-            int x = atoi(argv[2]);
-            int y = atoi(argv[3]);
+            /* 归一化写法用 atof(atoi 会把 "0.5" 截成 0);
+               像素写法则两者等价,故统一用 atof */
+            double dx = atof(argv[2]);
+            double dy = atof(argv[3]);
+            int x = normCoord ? (int)(dx * SWLINK_SCREEN_W) : (int)dx;
+            int y = normCoord ? (int)(dy * SWLINK_SCREEN_H) : (int)dy;
             printf("注入触摸 (%d, %d)\n", x, y);
             ok = files.touch(x, y);
             if (!ok) fprintf(stderr, "注入失败: %s\n", files.lastError().c_str());
             else printf("完成\n");
+
+            /* 点击后回存一张截图,供视觉断言与下一步坐标定位 */
+            if (ok && !saveShot.empty()) {
+                std::string remote = latestAlbumJpeg(files);
+                if (remote.empty()) {
+                    fprintf(stderr, "找不到相册截图,无法 --save\n");
+                    ok = false;
+                } else if (!downloadPath(files, remote, saveShot)) {
+                    fprintf(stderr, "保存截图失败: %s\n", files.lastError().c_str());
+                    ok = false;
+                } else {
+                    printf("截图 -> %s\n", saveShot.c_str());
+                }
+            }
         }
     } else if (cmd == "df") {
         uint64_t total = 0, freeSpace = 0;
