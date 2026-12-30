@@ -168,7 +168,8 @@ enum {
     /* 与 HiddbgNpadButton_Capture 同位:注入这一位系统按截图处理 */
     SWLINK_KEY_STICK_L_DOWN = 1ULL << 19,
     SWLINK_KEY_CAPTURE      = 1ULL << 19,
-    /* 以下四位落在 0xfffffffff00fffff 掩码的空洞里,当前无效 */
+    /* 以下四位的 buttons 落在 0xfffffffff00fffff 掩码的空洞里,button 侧无效;
+       但 analog_stick_r 模拟量不经该掩码,故 stickForButtons 仍会写 */
     SWLINK_KEY_STICK_R_LEFT = 1ULL << 20,
     SWLINK_KEY_STICK_R_UP   = 1ULL << 21,
     SWLINK_KEY_STICK_R_RIGHT= 1ULL << 22,

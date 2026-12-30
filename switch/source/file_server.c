@@ -420,7 +420,28 @@ static Result hdlsAttachFullKey(void)
 }
 
 /* 注入一次按键:置位 -> 睡一拍让应用 padUpdate 扫到 -> 清位。
-   不清位的话应用只会看到「一直按着」,拿不到 keysDown 的边沿。 */
+   不清位的话应用只会看到「一直按着」,拿不到 keysDown 的边沿。
+
+   stick* 四个伪键(bit16-19/20-23)会连带写对应的模拟量:应用侧
+   padGetButtons() 读 buttons、padGetStickPos() 读 analog_stick_*,
+   这是两条独立通道。只写 buttons 时摇杆推动类的应用(如依赖 axes 的
+   列表滚动)扫不到输入 —— 故 StickLLeft/Up/Right/Down 与
+   StickRLeft/Up/Right/Down 八位同时置满偏模拟量。 */
+#define SWLINK_STICK_FULL 0x7FFF
+
+static void stickForButtons(u64 buttons, HidAnalogStickState* l, HidAnalogStickState* r)
+{
+    l->x = l->y = r->x = r->y = 0;
+    if (buttons & SWLINK_KEY_STICK_L_LEFT)  l->x = -SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_L_RIGHT) l->x =  SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_L_UP)    l->y = -SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_L_DOWN)  l->y =  SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_R_LEFT)  r->x = -SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_R_RIGHT) r->x =  SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_R_UP)    r->y = -SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_R_DOWN)  r->y =  SWLINK_STICK_FULL;
+}
+
 static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 buttons)
 {
     if (!buttons) return SWLINK_FT_ERR_BAD_REQUEST;
@@ -434,6 +455,8 @@ static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 buttons)
     list.total_entries = 1;
     list.entries[0].handle = g_hdlsHandle;
     list.entries[0].state.buttons = buttons;
+    stickForButtons(buttons, &list.entries[0].state.analog_stick_l,
+                          &list.entries[0].state.analog_stick_r);
     list.entries[0].state.flags = 1u;              /* IsPowered */
     list.entries[0].state.battery_level = 0x7FFFu;
 
@@ -442,6 +465,10 @@ static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 buttons)
     if (R_SUCCEEDED(rc)) {
         svcSleepThread(250000000ULL); /* 250ms,确保应用完成一次 padUpdate */
         list.entries[0].state.buttons = 0;
+        list.entries[0].state.analog_stick_l.x = 0;
+        list.entries[0].state.analog_stick_l.y = 0;
+        list.entries[0].state.analog_stick_r.x = 0;
+        list.entries[0].state.analog_stick_r.y = 0;
         hiddbgApplyHdlsStateList(g_hdlsSession, &list);
     }
     injectUnlock();

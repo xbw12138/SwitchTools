@@ -110,6 +110,14 @@ cd switch && make                # 产物: switch/swlink.nsp
 左摇杆的右/下伪键。`hiddbgApplyHdlsStateList` 读的是前者，所以系统按
 Home / Capture 响应。两组名字都能用，写哪个纯看意图。
 
+### 摇杆为什么要同时写模拟量
+
+应用侧读摇杆走 `padGetStickPos()`（取 `state.analog_stick_l/r`），读按键走
+`padGetButtons()`（取 `state.buttons`）—— **两条独立通道**。只写 `buttons` 时
+依赖模拟量的应用（列表滚动、摇杆视角）扫不到输入。所以 `stick*` 八位会连带
+写满偏模拟量（`0x7FFF`，borealis 用它做归一化分母），清位时四个轴分量一并归零。
+详见 `references/automation.md`。
+
 ### 两个已知限制
 
 1. **掌机模式下方向键无效。** borealis 在掌机模式把 `HidNpadButton_Up/Down/

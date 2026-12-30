@@ -57,6 +57,40 @@ hiddbgApplyHdlsStateList(g_hdlsSession, &list);
 真机验证：27 项注入全通过，且在 **AnyCloud 内部与系统主菜单均生效** —— 注入是
 全局系统级的，不局限于某个应用。
 
+### 摇杆是两条通道：buttons 与 analog_stick
+
+**「摇杆不好使」的根因不是映射错，是漏写了一个字段。** 应用侧读摇杆走的是
+`padGetStickPos()`，它取 `state.analog_stick_l/r`；而读按键走 `padGetButtons()`，
+取 `state.buttons`。**两条独立通道**：
+
+```cpp
+/* borealis switch_input.cpp: updateControllerStateInner() */
+uint64_t keysDown = padGetButtons(pad);              /* <- state.buttons */
+HidAnalogStickState analog_stick_l = padGetStickPos(pad, 0);  /* <- analog_stick_l */
+HidAnalogStickState analog_stick_r = padGetStickPos(pad, 1);  /* <- analog_stick_r */
+```
+
+第一版只写 `state.buttons`，`analog_stick_l/r` 全留 0，所以依赖**模拟量**的应用
+（列表滚动、摇杆视角）扫不到输入。修法是在 `handleKey` 里按位连带写满偏模拟量：
+
+```c
+#define SWLINK_STICK_FULL 0x7FFF
+
+static void stickForButtons(u64 buttons, HidAnalogStickState* l, HidAnalogStickState* r)
+{
+    l->x = l->y = r->x = r->y = 0;
+    if (buttons & SWLINK_KEY_STICK_L_LEFT)  l->x = -SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_L_RIGHT) l->x =  SWLINK_STICK_FULL;
+    /* ...Up/Down 与 R 侧同理,y 轴取负(屏幕坐标 y 向下) */
+}
+```
+
+清位时**四个轴分量都要归零**，与 `buttons` 一起二次下发 —— 否则应用看到摇杆
+一直停在满偏位置。
+
+注意 `0x7FFF` 这个量程：borealis 用 `analog_stick_l.x / 0x7FFF` 归一化，
+`HidNpadGcState` 的注释也写明触发器有效范围是 `0x0-0x7FFF`。
+
 ### bit18/19 一名两用：hiddbg 与 hid 的语义撞位
 
 `stickl-right` 触发 Home、`stickl-down` 触发截图，都不是 bug，根因在头文件里：
