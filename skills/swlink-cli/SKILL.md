@@ -12,7 +12,7 @@ description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlin
 配套资源（与本文件同目录；仓库内位于 `skills/swlink-cli/`）：
 
 - `scripts/smoke-test.sh` — 一键冒烟测试
-- `scripts/keys-test.sh` — 24 个按键注入验证
+- `scripts/keys-test.sh` — 27 项按键注入验证（24 位 + home/capture/shot 撞位别名）
 - `references/protocol.md` — USB 文件协议与固件实现约束
 - `references/troubleshooting.md` — 完整排障手册
 - `references/automation.md` — 按键注入与系统键的能力边界
@@ -22,7 +22,7 @@ description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlin
 1. 设备端已部署 SwLink sysmodule（title id `00FF0000A53B5A57`，`/atmosphere/contents/00FF0000A53B5A57/exefs.nsp`），且主机已开机
    - 最省事：Switch 上打开 NXMiniApp 容器 → 应用商店 → **SwLink** → 安装 → 重启主机；之后可一键升级
    - 手动装：解压 `dist/swlink-sysmodule-sd.zip` 到 SD 卡根目录（含 `exefs.nsp`、`toolbox.json`、`flags/boot2.flag`）
-   - 当前版本 **1.5.0**：新增 `key` 按键注入（24 键，hiddbg 虚拟手柄）与 `launch` NRO 启动；1.2.0 起支持局域网文件通道；1.1.0 修复 HOS 23.0.1 下 NPDM 被拒加载与休眠唤醒后监听线程空转
+   - 当前版本 **1.5.0**：新增 `key` 按键注入（hiddbg 虚拟手柄挂载）与 `launch` NRO 启动；1.2.0 起支持局域网文件通道；1.1.0 修复 HOS 23.0.1 下 NPDM 被拒加载与休眠唤醒后监听线程空转
 2. USB-C **数据线**直插 Mac 机身口，不经过 hub / 扩展坞 / 显示器
 3. Switch 屏幕亮着、未休眠
 4. **SwLink.app 必须已退出**——USB 接口独占，App 在运行会报 `claim_interface: Access denied`
@@ -95,15 +95,30 @@ cd switch && make                # 产物: switch/swlink.nsp
 | 摇杆按压 | `stickl` `stickr` |
 | 肩键扳机 | `l` `r` `zl` `zr` |
 | 系统键 | `plus` `minus` |
+| **Home 主菜单** | `home`（= `stickl-right`，同一个位 bit18） |
+| **截图** | `capture` `shot`（= `stickl-down`，同一个位 bit19） |
 | 方向键 | `left` `up` `right` `down` |
-| 左摇杆伪键 | `stickl-left` `stickl-up` `stickl-right` `stickl-down` |
-| 右摇杆伪键 | `stickr-left` `stickr-up` `stickr-right` `stickr-down` |
-| **截图** | `capture` `shot`（= `stickl-down`，同一个位的语义别名） |
+| 左摇杆伪键 | `stickl-left` `stickl-up` |
+| 右摇杆伪键 | `stickr-left` `stickr-up` `stickr-right` `stickr-down`（**当前无效**，见下） |
 
-**掌机模式下导航要用 `stickl-*`，不要用方向键。** borealis 在掌机模式把
-`HidNpadButton_Up/Down/Left/Right` 映射为 `None`，只认 `Any*` 系列（含摇杆伪键）。
-见 `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp` 的
-`SWITCH_BUTTONS_HALF_MAPPING`。
+### 位语义撞位：bit18/19 一名两用
+
+`stickl-right` 实测触发的是 **Home 主菜单**，`stickl-down` 触发的是 **截图** ——
+这不是 bug。`hiddbg.h` 里有个独立枚举 `HiddbgNpadButton`，只额外定义
+`bit18 = Home`、`bit19 = Capture`；而 `hid.h` 的 `HidNpadButton` 把同两位读作
+左摇杆的右/下伪键。`hiddbgApplyHdlsStateList` 读的是前者，所以系统按
+Home / Capture 响应。两组名字都能用，写哪个纯看意图。
+
+### 两个已知限制
+
+1. **掌机模式下方向键无效。** borealis 在掌机模式把 `HidNpadButton_Up/Down/
+   Left/Right` 映射为 `None`，只认 `Any*` 系列（含摇杆伪键）。导航要用
+   `stickl-left` / `stickl-up`。见
+   `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp`
+   的 `SWITCH_BUTTONS_HALF_MAPPING`。
+2. **`stickr-*` 四位当前无效。** hiddbg 对 `buttons` 做掩码
+   `0xfffffffff00fffff`（9.0.0+），bit20-31 被清零，右摇杆伪键整段落在洞里。
+   注入返回 OK 但界面无反应。
 
 ### 截图
 
@@ -118,7 +133,7 @@ $CLI get /emuMMC/SD00/Nintendo/Album/2026/12/31/<文件名>.jpg ./shot.jpg
 
 ### 暂不支持
 
-Home、锁屏/解锁 —— sysmodule 是 `AppletType_None`，这些系统键在 IPC 层拿不到
+锁屏/解锁 —— sysmodule 是 `AppletType_None`，这些系统键在 IPC 层拿不到
 有效会话。详见 `references/automation.md`。
 
 ## 路径规则
@@ -160,9 +175,9 @@ CLI="./mac/build/swlink-cli --host 192.168.31.164"
 # 构建 → 推送 → 启动(免进 hbmenu)
 $CLI launch ./cloud.nro
 
-# 界面导航:下移两项后确认
-$CLI key stickl-down
-$CLI key stickl-down
+# 界面导航:下移两项后确认(注意 stickl-down 是截图,导航别用它)
+$CLI key stickl-up
+$CLI key stickl-left
 $CLI key a
 
 # 截图并拉回比对
@@ -170,7 +185,7 @@ $CLI key capture
 $CLI ls /emuMMC/SD00/Nintendo/Album/2026/12/31
 
 # 组合写法(一次注入多个位)
-$CLI key stickl-down,a
+$CLI key stickl-left,a
 
 # 拉日志排查
 $CLI get /SwLink.log /tmp/swlink.log
@@ -190,7 +205,7 @@ bash scripts/smoke-test.sh <cli 路径>
 按键注入验证：
 
 ```sh
-bash scripts/keys-test.sh                     # 逐个注入 24 个按键并核对掩码
+bash scripts/keys-test.sh                     # 逐个注入 27 项并核对掩码
 bash scripts/keys-test.sh --host 192.168.31.164
 ```
 

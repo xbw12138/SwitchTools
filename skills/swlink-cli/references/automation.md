@@ -39,39 +39,62 @@ hiddbgApplyHdlsStateList(g_hdlsSession, &list);
 
 ### 覆盖的按键
 
-24 个位，与 libnx `HidNpadButton` **逐位吻合**（设备端原样透传，不做位映射，
-所以 `swlink_protocol.h` 里的枚举顺序不可改动）：
+24 个位，设备端原样透传、不做位映射，所以 `swlink_protocol.h` 里的枚举顺序
+不可改动：
 
-| 类别 | 按键 | 掩码 |
-|---|---|---|
-| 面键 | a b x y | bit0-3 |
-| 摇杆按压 | stickl stickr | bit4-5 |
-| 肩键扳机 | l r zl zr | bit6-9 |
-| 系统键 | plus minus | bit10-11 |
-| 方向键 | left up right down | bit12-15 |
-| 左摇杆伪键 | stickl-{left,up,right,down} | bit16-19 |
-| 右摇杆伪键 | stickr-{left,up,right,down} | bit20-23 |
+| 类别 | 按键 | 掩码 | 真机行为 |
+|---|---|---|---|
+| 面键 | a b x y | bit0-3 | 正常 |
+| 摇杆按压 | stickl stickr | bit4-5 | 正常 |
+| 肩键扳机 | l r zl zr | bit6-9 | 正常 |
+| 系统键 | plus minus | bit10-11 | 正常 |
+| 方向键 | left up right down | bit12-15 | 掌机模式无效，见下 |
+| 左摇杆伪键 | stickl-left / stickl-up | bit16-17 | 正常 |
+| **bit18** | `home` = `stickl-right` | 0x40000 | 触发 **Home 主菜单** |
+| **bit19** | `capture`/`shot` = `stickl-down` | 0x80000 | 触发 **截图** |
+| 右摇杆伪键 | stickr-{left,up,right,down} | bit20-23 | **无效**，被掩码挡掉 |
 
-真机验证：24/24 通过，且在 **AnyCloud 内部与系统主菜单均生效** —— 注入是全局
-系统级的，不局限于某个应用。
+真机验证：27 项注入全通过，且在 **AnyCloud 内部与系统主菜单均生效** —— 注入是
+全局系统级的，不局限于某个应用。
 
-### 截图键：capture / shot
+### bit18/19 一名两用：hiddbg 与 hid 的语义撞位
 
-`key capture`（别名 `key shot`）触发截图，真机验证在 AnyCloud 与系统主菜单都生效。
-
-它复用 **bit19**（`SWLINK_KEY_STICK_L_DOWN`），也就是 `stickl-down` 的语义别名。
-原因是 `HidNpadButton` 枚举里**没有 Capture 位** —— Capture 属于独立的
-`HidCaptureButtonState` 共享内存通道（`hid.h` 的 HidCaptureButton 段），而系统 UI
-读的是组合掩码：
+`stickl-right` 触发 Home、`stickl-down` 触发截图，都不是 bug，根因在头文件里：
 
 ```c
-HidNpadButton_AnyDown = HidNpadButton_Down | HidNpadButton_StickLDown | HidNpadButton_StickRDown
+/* hiddbg.h —— hiddbgApplyHdlsStateList 真正读的这一套 */
+typedef enum {
+    HiddbgNpadButton_Home    = BIT(18),   ///< HOME button
+    HiddbgNpadButton_Capture = BIT(19),   ///< Capture button
+} HiddbgNpadButton;
 ```
 
-只置 bit19 时被系统认作「有向下输入」，进而触发截图动作。所以这不是巧合，
-而是**组合掩码的位运算结果**：`0x80000 & AnyDown != 0`。
+而 `hid.h` 的 `HidNpadButton` 把同两位读作左摇杆伪键：
 
-逐个单测排除了其他键：其余 23 个键单独发送均不截图，只有 bit19 稳定触发。
+```c
+HidNpadButton_StickLRight = BITL(18),     ///< Left Stick ... moved Right
+HidNpadButton_StickLDown  = BITL(19),     ///< Left Stick ... moved Down
+```
+
+我们注入的是 `hiddbgApplyHdlsStateList`，走的是 `HiddbgNpadButton` 语义，所以
+系统按 Home / Capture 响应。CLI 因此给每位留两个名字，写哪个纯看意图：
+`home`|`stickl-right`、`capture`|`shot`|`stickl-down`。
+
+> 第一版文档把截图归因于 `AnyDown` 组合掩码的位运算（`0x80000 & AnyDown != 0`），
+> 是错的 —— 那是巧合式的解释。真正原因是 `HiddbgNpadButton_Capture` 占的就是
+> bit19。逐个单测排除其他 23 个键的过程仍然有效。
+
+### stickr-* 为什么无效
+
+hiddbg 对 `buttons` 字段做掩码（9.0.0+）：
+
+```c
+u64 buttons;   ///< See HiddbgNpadButton. [9.0.0+] Masked with 0xfffffffff00fffff.
+```
+
+`0xfffffffff00fffff` 放行的正是 bit0-19 与 bit32-63，**bit20-31 被清零**。
+右摇杆伪键整段落在 bit20-23，全在洞里 —— 注入返回 OK 但界面无反应。要救它得
+换 `HidDebugPadState`（`HidDeviceType_DebugPad`）那条通道，目前没做。
 
 ### 截图存放位置
 
@@ -108,9 +131,12 @@ HidNpadButton_None, // BUTTON_LEFT
 
 | 场景 | 该用哪个 |
 |---|---|
-| AnyCloud（borealis）掌机模式 | `stickl-down` 等 `stickl-*` |
+| AnyCloud（borealis）掌机模式 | `stickl-left` / `stickl-up`（bit18/19 被 Home/Capture 占走，别用） |
 | AnyCloud 主机模式 | `down` 等方向键也可 |
 | 系统主菜单 / hbmenu | 两者都行 |
+
+注意这条与上面的撞位叠加后的实际后果：掌机模式导航**只剩 bit16/17 两个方向**
+可用，右摇杆又全被掩码挡掉，所以下移目前无键可用。这是已知缺口，不是用法错误。
 
 ## NRO 启动（launch）
 
@@ -123,14 +149,15 @@ loader 的 next-load 流程，环境块里没有这个条目。
 
 所以当前状态是：**推送有效，启动需走 hbmenu**。
 
-## 六种系统键实现全部失败
+## 系统键：Home 通了，锁屏没通
 
-Home / 锁屏这两个键，试了六种写法：
+Home / Capture 最终靠 `key` 这条路做成了（bit18 / bit19，见上文撞位一节）。
+锁屏仍然不通，试过的写法：
 
 | # | 做法 | 结果 | 原因 |
 |---|---|---|---|
 | 1 | `appletPerformSystemButtonPressingIfInFocus` | `0x1159` NotFound | sysmodule 是 `AppletType_None`，无 applet 焦点会话 |
-| 2 | FullKey 手柄 `buttons` 写 bit24/25 | `rc=0` 但无反应 | Home/Capture 不在 `HidNpadButton` 枚举里，高位被系统忽略 |
+| 2 | FullKey 手柄 `buttons` 写 **bit24/25** | `rc=0` 但无反应 | 位置选错了 —— 该写的是 bit18/19（`HiddbgNpadButton`），bit24/25 是 SL/SR |
 | 3 | `hidsysActivateHome/Sleep/CaptureButton` | `rc=0` 但无反应 | 激活了共享内存，消费者是 AM-sysmodule，它不看 sysmodule 的激活 |
 | 4 | `hiddbgSetSleepButtonAutoPilotState` | `0xe401` InvalidHandle | SleepButton 会话句柄无效 |
 | 5 | `pmshellTerminateProcess` | **卡死文件线程** | 连后续 `ls` 都无响应；去掉 `serviceClose` 仍卡，卡点在 IPC 调用本身 |

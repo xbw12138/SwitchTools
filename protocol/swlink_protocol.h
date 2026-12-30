@@ -129,8 +129,19 @@ typedef enum {
     SwlinkFt_Launch = 11,/* 启动 nro:请求 payload = [u16 len][路径][u16 len][args] */
 } SwlinkFtCmd;
 
-/* SwlinkFt_Key 的按键位掩码,与 libnx HidNpadButton 完全一致
-   (设备端拿到后原样透传给 hid,不做位映射,故此处顺序不可改动) */
+/* SwlinkFt_Key 的按键位掩码,设备端原样透传给 hiddbg,不做位映射,故顺序不可改动。
+
+   位定义有两套,这是真机踩出来的:
+   · HidNpadButton(hid.h) 把 bit16-23 当作四个摇杆的左/上/右/下伪键;
+   · HiddbgNpadButton(hiddbg.h) 才是 hiddbgApplyHdlsStateList 真正读的位,
+     它只额外定义 bit18=Home、bit19=Capture,其余位沿用 HidNpadButton。
+   两者在 bit18/19 撞位,所以注入 0x40000 得到 Home 而非"左摇杆右",
+   注入 0x80000 得到截图而非"左摇杆下" —— 不是巧合,是同一位的两种语义。
+
+   另外 hiddbg 对 buttons 做 0xfffffffff00fffff 掩码(9.0.0+),bit20-31 被清零,
+   故 stickr-* 四个伪键目前送不进去;方向键 left/up/right/down 则被掌机模式的
+   borealis 映射为 None(见 switch_input.cpp 的 SWITCH_BUTTONS_HALF_MAPPING),
+   导航要靠 stickl-*。 */
 enum {
     SWLINK_KEY_A            = 1ULL << 0,
     SWLINK_KEY_B            = 1ULL << 1,
@@ -150,17 +161,17 @@ enum {
     SWLINK_KEY_DPAD_DOWN    = 1ULL << 15,
     SWLINK_KEY_STICK_L_LEFT = 1ULL << 16,
     SWLINK_KEY_STICK_L_UP   = 1ULL << 17,
+    /* 与 HiddbgNpadButton_Home 同位:注入这一位系统按 Home 处理 */
     SWLINK_KEY_STICK_L_RIGHT= 1ULL << 18,
+    SWLINK_KEY_HOME         = 1ULL << 18,
+    /* 与 HiddbgNpadButton_Capture 同位:注入这一位系统按截图处理 */
     SWLINK_KEY_STICK_L_DOWN = 1ULL << 19,
+    SWLINK_KEY_CAPTURE      = 1ULL << 19,
+    /* 以下四位落在 0xfffffffff00fffff 掩码的空洞里,当前无效 */
     SWLINK_KEY_STICK_R_LEFT = 1ULL << 20,
     SWLINK_KEY_STICK_R_UP   = 1ULL << 21,
     SWLINK_KEY_STICK_R_RIGHT= 1ULL << 22,
     SWLINK_KEY_STICK_R_DOWN = 1ULL << 23,
-    /* Capture(截图)。HidNpadButton 枚举里没有这一位 —— 它属于独立的
-       HidCaptureButton 共享内存通道。真机验证发现系统 UI 读的是组合掩码
-       AnyDown(= Down|StickLDown|StickRDown),只置 bit19 即被认作"向下输入"
-       并触发截图,故 capture 复用 StickLDown 的位,CLI 另给一个语义别名。 */
-    SWLINK_KEY_CAPTURE      = 1ULL << 19,
 };
 
 /* SwlinkFt_Exit 系统键:五种 sysmodule 实现全部无效(applet 会话缺失、

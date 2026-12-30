@@ -40,15 +40,15 @@ static void usage()
         "  key   <按键>                 注入按键到前台应用(见下表,可逗号组合)\n"
         "\n"
         "按键名:key  a b x y l r zl zr plus minus left up right down\n"
-        "        stickl stickr stickl-{left,up,right,down} stickr-{left,up,right,down}\n"
-        "        capture shot           截图(stickl-down 的语义别名,同一个位)\n"
+        "        stickl stickr stickl-{left,up} home capture(= shot = stickl-down)\n"
+        "        stickr-{left,up,right,down}  右摇杆四位被 hiddbg 掩码挡掉,暂无效\n"
         "        组合示例 key down,a = 先下移再确认\n"
         "\n"
         "注意:注入对 AnyCloud 与系统主菜单均已验证生效。掌机模式下\n"
-        "        borealis 把方向键映射为 None,导航请用 stickl-* 系列。\n"
-        "\n"
-        "暂不支持:Home / 锁屏解锁 —— sysmodule 无 applet 会话,\n"
-        "        这些系统键在 IPC 层拿不到有效句柄,需应用侧读控制文件实现。\n"
+        "        borealis 把方向键映射为 None,导航请用 stickl-left/up。\n"
+        "        bit18/19 有两重语义:HiddbgNpadButton 读作 Home/Capture,\n"
+        "        HidNpadButton 读作左摇杆右/下。真机确认系统按前者响应,\n"
+        "        故 stickl-right 触发 Home 主菜单、stickl-down 触发截图。\n"
         "\n"
         "示例:\n"
         "  swlink-cli ls /switch\n"
@@ -75,15 +75,17 @@ static bool parseKey(const std::string& spec, uint64_t& out)
         { "stickl", SWLINK_KEY_STICK_L },{ "stickr", SWLINK_KEY_STICK_R },
         { "stickl-left", SWLINK_KEY_STICK_L_LEFT },
         { "stickl-up", SWLINK_KEY_STICK_L_UP },
+        /* bit18/19 各占两个名字:hiddbg 把这两位读作 Home/Capture,
+           HidNpadButton 把它们读作左摇杆的右/下。真机确认系统按前者响应。 */
         { "stickl-right", SWLINK_KEY_STICK_L_RIGHT },
+        { "home", SWLINK_KEY_HOME },
         { "stickl-down", SWLINK_KEY_STICK_L_DOWN },
+        { "capture", SWLINK_KEY_CAPTURE },
+        { "shot", SWLINK_KEY_CAPTURE },
         { "stickr-left", SWLINK_KEY_STICK_R_LEFT },
         { "stickr-up", SWLINK_KEY_STICK_R_UP },
         { "stickr-right", SWLINK_KEY_STICK_R_RIGHT },
         { "stickr-down", SWLINK_KEY_STICK_R_DOWN },
-        /* capture 是 stickl-down 的语义别名:同一位(bit19),两个名字 */
-        { "capture", SWLINK_KEY_CAPTURE },
-        { "shot", SWLINK_KEY_CAPTURE },
     };
 
     size_t pos = 0;

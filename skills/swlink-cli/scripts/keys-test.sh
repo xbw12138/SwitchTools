@@ -50,7 +50,8 @@ EXPECTED=(
     "stickl-right:0x40000" "stickl-down:0x80000"
     "stickr-left:0x100000" "stickr-up:0x200000"
     "stickr-right:0x400000" "stickr-down:0x800000"
-    # 截图:stickl-down 的语义别名,同一个位
+    # bit18/19 各占两个名字(hiddbg 与 HidNpadButton 的语义撞位)
+    "home:0x40000"
     "capture:0x80000" "shot:0x80000"
 )
 
@@ -77,18 +78,17 @@ for entry in "${EXPECTED[@]}"; do
 done
 
 echo "=============================="
-echo "通过 $pass / 失败 $fail (26 项,含 capture/shot 两个截图别名)"
+echo "通过 $pass / 失败 $fail (27 项,含 home/capture/shot 三个撞位别名)"
 
 if [[ "$fail" -gt 0 ]]; then
     echo
     echo "排查提示:"
     echo "  · 全部失败且报「接收响应时连接断开」-> 文件线程被卡死,重启主机"
     echo "  · 注入成功但界面无反应 -> 掌机模式下方向键被 borealis 映射为 None,"
-    echo "    AnyCloud 里请改用 stickl-* 系列"
+    echo "    AnyCloud 里请改用 stickl-left/up;stickr-* 四位被 hiddbg 掩码挡掉"
     exit 1
 fi
 
 echo
-echo "PASS: 26 项按键注入全部正确(24 个按键 + capture/shot 两个截图别名)"
-echo "注意:这只验证 CLI→协议→sysmodule 三段链路;界面是否响应取决于前台应用,"
-echo "      掌机模式下 AnyCloud 只认 stickl-* 而非方向键。"
+echo "PASS: 27 项按键注入全部正确(24 个按键 + home/capture/shot 三个撞位别名)"
+echo "注意:这只验证 CLI→协议→sysmodule 三段链路;界面是否响应取决于前台应用。"
