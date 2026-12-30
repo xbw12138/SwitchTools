@@ -113,7 +113,7 @@ state->axes[LEFT_Y] = (float)analog_stick_l.y / (float)0x7FFF * -1.0f;
 注意 `0x7FFF` 这个量程：borealis 用 `analog_stick_l.x / 0x7FFF` 归一化，
 `HidNpadGcState` 的注释也写明触发器有效范围是 `0x0-0x7FFF`。
 
-### bit18/19 一名两用：hiddbg 与 hid 的语义撞位
+### bit18/19：hiddbg 层把这两位复用成 Home / Capture
 
 `stickl-right` 触发 Home、`stickl-down` 触发截图，都不是 bug，根因在头文件里：
 
@@ -135,6 +135,28 @@ HidNpadButton_StickLDown  = BITL(19),     ///< Left Stick ... moved Down
 我们注入的是 `hiddbgApplyHdlsStateList`，走的是 `HiddbgNpadButton` 语义，所以
 系统按 Home / Capture 响应。CLI 因此给每位留两个名字，写哪个纯看意图：
 `home`|`stickl-right`、`capture`|`shot`|`stickl-down`。
+
+**不是「两套语义打架」，而是同一套位的复用。** 系统内部还有第三套编号：
+
+```c
+/* hidsys.h: HidcfgDigitalButtonAssignment —— 系统配置层的按键编号 */
+HidcfgDigitalButtonAssignment_HomeButton    = 20,   ///< HomeButton
+HidcfgDigitalButtonAssignment_CaptureButton = 21,   ///< CaptureButton
+```
+
+Home/Capture 在系统层编号是 **20/21**，不是 18/19。而 `HiddbgNpadButton` 只有
+两位，注释写着「**For the remaining buttons, see HidNpadButton**」—— 它是
+**补充**枚举，不是平行枚举。所以 bit18/19 在 hiddbg 这一层被**复用**成
+Home/Capture，而非与 `HidNpadButton` 各说各话。
+
+这解释了一个此前没想通的现象：**`stickl-down` 会同时截图和下推，
+`stickl-right` 却只出主菜单**。因为 `HiddbgNpadButton` 只影响 `buttons`
+这一个字段的解释，而摇杆推动走的是 `analog_stick_l.y`（另一条通道）：
+
+| 注入 | `buttons` 的解释 | 结果 |
+|---|---|---|
+| bit19 | Capture | 截图 **+** 摇杆下推（两条通道都写） |
+| bit18 | Home | 只出主菜单 —— Home 没有对应的摇杆消费方 |
 
 > 第一版文档把截图归因于 `AnyDown` 组合掩码的位运算（`0x80000 & AnyDown != 0`），
 > 是错的 —— 那是巧合式的解释。真正原因是 `HiddbgNpadButton_Capture` 占的就是

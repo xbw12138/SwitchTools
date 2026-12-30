@@ -102,10 +102,17 @@ cd switch && make                # 产物: switch/swlink.nsp
 | 左摇杆伪键 | `stickl-left` `stickl-up` |
 | 右摇杆伪键 | `stickr-left` `stickr-up` `stickr-right` `stickr-down`（**当前无效**，见下） |
 
-### 位语义撞位：bit18/19 一名两用
+### bit18/19：hiddbg 层把这两位复用成 Home / Capture
 
-`hiddbg.h` 里有个独立枚举 `HiddbgNpadButton`，只额外定义 `bit18 = Home`、
-`bit19 = Capture`；而 `hid.h` 的 `HidNpadButton` 把同两位读作左摇杆的右/下伪键。
+`hiddbg.h` 的 `HiddbgNpadButton` 只有两位，注释写着「For the remaining buttons,
+see `HidNpadButton`」—— 它是**补充**枚举，把 bit18/19 **复用**成 Home/Capture，
+而不是与 `HidNpadButton` 各说各话。系统配置层的编号更是 20/21：
+
+```c
+HidcfgDigitalButtonAssignment_HomeButton    = 20,   /* hidsys.h */
+HidcfgDigitalButtonAssignment_CaptureButton = 21,
+```
+
 两组名字都能用，写哪个纯看意图：
 
 | 位 | 名字 | 真机行为 |

@@ -134,10 +134,13 @@ typedef enum {
 
    位定义有两套,这是真机踩出来的:
    · HidNpadButton(hid.h) 把 bit16-23 当作四个摇杆的左/上/右/下伪键;
-   · HiddbgNpadButton(hiddbg.h) 才是 hiddbgApplyHdlsStateList 真正读的位,
-     它只额外定义 bit18=Home、bit19=Capture,其余位沿用 HidNpadButton。
-   两者在 bit18/19 撞位,所以注入 0x40000 得到 Home 而非"左摇杆右",
-   注入 0x80000 得到截图而非"左摇杆下" —— 不是巧合,是同一位的两种语义。
+   · HiddbgNpadButton(hiddbg.h) 才是 hiddbgApplyHdlsStateList 真正读的位。
+     它只有两位(bit18=Home、bit19=Capture),注释写明"For the remaining
+     buttons, see HidNpadButton" —— 是补充枚举,把这两位复用成系统键,
+     其余位沿用 HidNpadButton。系统配置层(hidsys.h 的
+     HidcfgDigitalButtonAssignment)编号更是 20/21。
+   所以注入 0x40000 得到 Home 而非"左摇杆右"、0x80000 得到截图而非
+   "左摇杆下" —— 不是两套语义打架,是同一层里的位复用。
 
    另外 hiddbg 对 buttons 做 0xfffffffff00fffff 掩码(9.0.0+),bit20-31 被清零,
    故 stickr-* 四个伪键目前送不进去;方向键 left/up/right/down 则被掌机模式的
