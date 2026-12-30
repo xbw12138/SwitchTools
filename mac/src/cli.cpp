@@ -38,6 +38,7 @@ static void usage()
         "  mv    <远端旧> <远端新>\n"
         "  df                            显示 SD 卡容量\n"
         "  key   <按键>                 注入按键到前台应用(见下表,可逗号组合)\n"
+        "  touch <x> <y>                注入坐标点击(屏幕像素坐标)\n"
         "\n"
         "按键名:key  a b x y l r zl zr plus minus left up right down\n"
         "        stickl stickr stickl-{left,up} home capture(= shot = stickl-down)\n"
@@ -58,6 +59,7 @@ static void usage()
         "  swlink-cli --host 192.168.31.164 ls /switch\n"
         "  swlink-cli key down\n"
         "  swlink-cli key down,a\n"
+        "  swlink-cli touch 640 360\n"
         "  swlink-cli launch ./cloud.nro\n");
 }
 
@@ -451,6 +453,16 @@ int main(int argc, char** argv)
                 if (!ok) fprintf(stderr, "注入失败: %s\n", files.lastError().c_str());
                 else printf("完成\n");
             }
+        }
+    } else if (cmd == "touch") {
+        if (argc < 4) { usage(); ok = false; }
+        else {
+            int x = atoi(argv[2]);
+            int y = atoi(argv[3]);
+            printf("注入触摸 (%d, %d)\n", x, y);
+            ok = files.touch(x, y);
+            if (!ok) fprintf(stderr, "注入失败: %s\n", files.lastError().c_str());
+            else printf("完成\n");
         }
     } else if (cmd == "df") {
         uint64_t total = 0, freeSpace = 0;

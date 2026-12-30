@@ -477,6 +477,40 @@ static u32 handleExit(FileSession* s, SwlinkFtHeader* resp, u32 sysKey)
     return respond(s, resp, NULL, 0) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
 }
 
+/* 坐标触摸:x/y 走 header 的 offset/size 字段(均为 u64,s32 范围够用)。
+   hiddbg 的 TouchScreen AutoPilot 只写一次共享内存,不需要 HDLS 那套显式挂载,
+   所以比 handleKey 简单得多。语义与按键同构:先送 Start,睡一拍让应用 padUpdate
+   扫到,再送 End —— 否则应用只看到「手指一直按着」,拿不到按下/抬起的边沿。
+   读侧由 borealis 的 updateTouchStates() 调 hidGetTouchScreenStates 消费。 */
+static u32 handleTouch(FileSession* s, SwlinkFtHeader* resp, s32 x, s32 y)
+{
+    if (x < 0 || y < 0) return SWLINK_FT_ERR_BAD_REQUEST;
+    if (!injectHiddbg()) return SWLINK_FT_ERR_UNSUPPORTED;
+
+    HidTouchState st = { 0 };
+    st.finger_id  = 0;              /* 单点场景够用 */
+    st.x          = (u32)x;
+    st.y          = (u32)y;
+    st.delta_time = 0;
+
+    injectLock();
+    st.attributes = HidTouchAttribute_Start;
+    Result rc = hiddbgSetTouchScreenAutoPilotState(&st, 1);
+    if (R_SUCCEEDED(rc)) {
+        svcSleepThread(250000000ULL); /* 250ms,与 handleKey 同构 */
+        st.attributes = HidTouchAttribute_End;
+        hiddbgSetTouchScreenAutoPilotState(&st, 1);
+    }
+    injectUnlock();
+
+    ftLog("注入触摸 (%d, %d)", x, y);
+    if (R_FAILED(rc)) {
+        sdLogRc("SetTouchScreenAutoPilotState", rc);
+        return mapError(rc);
+    }
+    return respond(s, resp, NULL, 0) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
+}
+
 /* 启动 nro:抄 nxlink 的方案 —— nxlink 是 Switch 侧 client 连回主机 28280
    端口,主机把 nro 推过去后 Switch 直接加载。sysmodule 这边没有等价的
    「按路径 spawn」IPC(pmshellLaunchProgram 只认 program_id,ldr: 只有四个
@@ -617,6 +651,10 @@ static bool handleOne(FileSession* s)
         break;
     case SwlinkFt_Launch:
         err = handleLaunch(s, &resp, payload, req.payload_len);
+        break;
+    case SwlinkFt_Touch:
+        /* x/y 走 header 的 offset/size,无 payload */
+        err = handleTouch(s, &resp, (s32)req.offset, (s32)req.size);
         break;
     default:
         err = SWLINK_FT_ERR_BAD_REQUEST;

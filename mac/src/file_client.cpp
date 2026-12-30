@@ -285,6 +285,13 @@ bool FileClient::key(uint64_t buttons)
     return request(SwlinkFt_Key, buttons, 0, {}, out);
 }
 
+bool FileClient::touch(int x, int y)
+{
+    std::vector<uint8_t> out;
+    /* x/y 复用 offset/size 两个 u64 字段:单点坐标不需要 payload */
+    return request(SwlinkFt_Touch, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, {}, out);
+}
+
 bool FileClient::launch(const std::string& remotePath, const std::string& args)
 {
     /* payload = [u16 len][path][u16 len][args];args 为空时写 0 长度 */

@@ -191,29 +191,54 @@ typedef struct { u64 buttons; } HiddbgSleepButtonAutoPilotState;
 所以真要做的话需要两次调用（置位→等待→清位），与 `handleKey` 同构。但当前被
 `0xe401 InvalidHandle` 挡住。
 
-## 坐标触摸（尚未实现）
+## 坐标触摸（touch）
 
-`key` 只覆盖按键，**坐标点击/滑动还没做** —— 协议、sysmodule、CLI 三处都还没有
-touch 相关代码。通道是齐的，而且比 `key` 更简单：触摸走 `hiddbg` 的
-**AutoPilot 单点状态**，不需要 `AttachHdlsVirtualDevice` 那套显式挂载。
+```sh
+swlink-cli --host <IP> touch <x> <y>     # 屏幕像素坐标,如 touch 640 360
+```
+
+协议命令位 `SwlinkFt_Touch = 12`，x/y 复用 header 的 `offset`/`size` 两个 u64
+字段（无需 payload）。
+
+比 `key` 简单得多 —— 触摸走 `hiddbg` 的 **AutoPilot 单点状态**，一次 IPC 写完，
+不需要 `AttachHdlsWorkBuffer` + `AttachHdlsVirtualDevice` 那套显式挂载：
 
 ```c
-/* 读侧(应用侧,AnyCloud 已在用):borealis 的 switch_input.cpp
-   updateTouchStates() 调 hidGetTouchScreenStates(&hidState, 1) 拿 x/y */
 HidTouchState st = { 0 };
 st.finger_id  = 0;
-st.x          = 1280;      /* 屏幕坐标 */
-st.y          = 720;
-st.attributes = HidTouchAttribute_Start;   /* 按下;结束用 _End */
+st.x          = (u32)x;
+st.y          = (u32)y;
 st.delta_time = 0;
+
+st.attributes = HidTouchAttribute_Start;              /* 按下 */
+hiddbgSetTouchScreenAutoPilotState(&st, 1);
+svcSleepThread(250000000ULL);                        /* 250ms,同 handleKey */
+st.attributes = HidTouchAttribute_End;               /* 抬起 */
 hiddbgSetTouchScreenAutoPilotState(&st, 1);
 ```
 
 `HidTouchAttribute` 只有 `Start`(bit0) 与 `End`(bit1) 两位，语义与 `key` 的
-「置位→睡一拍→清位」同构：先送 `Start`，等应用扫到，再送 `End`。最多 16 点
-（`HidTouchScreenState::touches[16]`），单点场景 count=1。
+「置位→睡一拍→清位」同构。**必须补 End** —— 否则应用只看到「手指一直按着」，
+拿不到按下/抬起的边沿，跟第一版 `key` 不清位的坑一模一样。
 
-同一条 AutoPilot 通道还有两个现成的：
+最多支持 16 点（`HidTouchScreenState::touches[16]`），当前实现固定 count=1 单点。
+
+### 读侧已被应用验证
+
+AnyCloud 的 borealis 每帧都在读这条通道，所以注入端写进去就能被消费：
+
+```cpp
+/* switch_input.cpp: updateTouchStates() */
+if (hidGetTouchScreenStates(&hidState, 1))
+    for (int i = 0; i < hidState.count; i++) {
+        state.position.x = hidState.touches[i].x / Application::windowScale;
+        state.position.y = hidState.touches[i].y / Application::windowScale;
+    }
+```
+
+注意读侧会除以 `windowScale`，所以 `touch` 传的是**物理屏幕像素**，不是逻辑坐标。
+
+### 同通道还有两个现成 API（均未实现）
 
 | 能力 | API | 状态结构 |
 |---|---|---|
@@ -221,15 +246,11 @@ hiddbgSetTouchScreenAutoPilotState(&st, 1);
 | 鼠标移动 / 滚轮 | `hiddbgSetMouseAutoPilotState` | `HiddbgMouseAutoPilotState`（x/y/delta/wheel/buttons） |
 | 键盘输入 | `hiddbgSetKeyboardAutoPilotState` | `HiddbgKeyboardAutoPilotState`（modifiers + keys[4]） |
 
-注意 `SleepButton` 那条 AutoPilot 当初返回 `0xe401 InvalidHandle` —— 说明
-AutoPilot 并非全都通，得逐个实测。但触摸这条的**读侧已被 borealis 验证可用**
-（`switch_input.cpp` 的 `updateTouchStates` 就在用 `hidGetTouchScreenStates`），
-风险比 SleepButton 小。
+鼠标与键盘的读侧同样在 borealis 里（`upToDateMouseStates` / `handleKeyboard`），
+补起来跟 touch 同构。
 
-应用侧消费触摸的位置：`AnyCloud/library/borealis/library/lib/core/application.cpp`
-每帧调 `inputManager->updateTouchStates(&rawTouch)`，再按 `fingerId` 匹配新旧点算出
-`TouchState` 分发给各 view（button / slider / scrolling_frame 等都吃触摸）。所以
-只要注入端把坐标写进共享内存，前台应用就能点到。
+注意 `SleepButton` 那条 AutoPilot 当初返回 `0xe401 InvalidHandle` —— 说明
+AutoPilot 并非全都通，得逐个实测。
 
 ## 截帧（尚未实现）
 

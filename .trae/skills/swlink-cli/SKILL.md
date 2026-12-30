@@ -85,6 +85,7 @@ cd switch && make                # 产物: switch/swlink.nsp
 | 命令 | 说明 |
 |---|---|
 | `key <按键>[,<按键>…]` | 注入按键到前台应用，逗号可组合（如 `key down,a`） |
+| `touch <x> <y>` | 注入坐标点击（屏幕物理像素，如 `touch 640 360`） |
 | `launch <本地.nro> [参数]` | 推送 NRO 并请求设备加载，免进 hbmenu |
 
 ### 按键名
@@ -133,8 +134,8 @@ $CLI get /emuMMC/SD00/Nintendo/Album/2026/12/31/<文件名>.jpg ./shot.jpg
 
 ### 暂不支持
 
-- **坐标触摸 / 鼠标 / 键盘** —— 通道齐备（`hiddbgSetTouchScreenAutoPilotState`
-  等三个 AutoPilot API），但尚未实现。详见 `references/automation.md`
+- **鼠标 / 键盘注入** —— 通道齐备（`hiddbgSetMouseAutoPilotState` /
+  `hiddbgSetKeyboardAutoPilotState`），但尚未实现。详见 `references/automation.md`
 - **锁屏/解锁** —— sysmodule 是 `AppletType_None`，这些系统键在 IPC 层拿不到
   有效会话。详见 `references/automation.md`
 

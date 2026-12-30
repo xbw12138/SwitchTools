@@ -38,6 +38,7 @@ Interrupt（握手/输入）、Stream（视频/音频）、File（文件传输�
 | Key | `SwlinkFt_Key` | 无（`offset` = 按键位掩码） | 无 |
 | Exit | `SwlinkFt_Exit` | 无（`offset` = 系统键类型） | 无 |
 | Launch | `SwlinkFt_Launch` | `[u16 len][路径][u16 len][args]` | 无 |
+| Touch | `SwlinkFt_Touch` | 无（`offset` = x，`size` = y） | 无 |
 
 状态码：`0` OK、`1` IO 错误、`2` 参数错误、`3` 路径不存在、`4` 路径过长、`5` 设备端不支持。
 

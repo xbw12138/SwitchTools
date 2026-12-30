@@ -127,6 +127,7 @@ typedef enum {
     SwlinkFt_Key    = 9, /* 注入按键:offset = SwlinkKey 位掩码,payload 为空 */
     SwlinkFt_Exit   = 10,/* 系统键:offset = SwlinkSystemKey,payload 为空 */
     SwlinkFt_Launch = 11,/* 启动 nro:请求 payload = [u16 len][路径][u16 len][args] */
+    SwlinkFt_Touch  = 12,/* 坐标触摸:offset = x,size = y,payload 为空 */
 } SwlinkFtCmd;
 
 /* SwlinkFt_Key 的按键位掩码,设备端原样透传给 hiddbg,不做位映射,故顺序不可改动。
