@@ -429,17 +429,20 @@ static Result hdlsAttachFullKey(void)
    StickRLeft/Up/Right/Down 八位同时置满偏模拟量。 */
 #define SWLINK_STICK_FULL 0x7FFF
 
+/* y 轴符号取自 Switch 原始约定:向下为正。borealis 读的时候会自己取负
+   (switch_input.cpp 的 `analog_stick_l.y / 0x7FFF * -1.0f`),所以这里
+   up 必须写正、down 写负,否则界面上推摇杆反而往下走 —— 真机实测过。 */
 static void stickForButtons(u64 buttons, HidAnalogStickState* l, HidAnalogStickState* r)
 {
     l->x = l->y = r->x = r->y = 0;
     if (buttons & SWLINK_KEY_STICK_L_LEFT)  l->x = -SWLINK_STICK_FULL;
     if (buttons & SWLINK_KEY_STICK_L_RIGHT) l->x =  SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_L_UP)    l->y = -SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_L_DOWN)  l->y =  SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_L_UP)    l->y =  SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_L_DOWN)  l->y = -SWLINK_STICK_FULL;
     if (buttons & SWLINK_KEY_STICK_R_LEFT)  r->x = -SWLINK_STICK_FULL;
     if (buttons & SWLINK_KEY_STICK_R_RIGHT) r->x =  SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_R_UP)    r->y = -SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_R_DOWN)  r->y =  SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_R_UP)    r->y =  SWLINK_STICK_FULL;
+    if (buttons & SWLINK_KEY_STICK_R_DOWN)  r->y = -SWLINK_STICK_FULL;
 }
 
 static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 buttons)
@@ -473,7 +476,10 @@ static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 buttons)
     }
     injectUnlock();
 
-    ftLog("注入按键 0x%llx", (unsigned long long)buttons);
+    /* 连模拟量一起记:buttons 对了不代表摇杆通道通,排查时要能区分 */
+    ftLog("注入按键 0x%llx L(%d,%d) R(%d,%d)", (unsigned long long)buttons,
+          list.entries[0].state.analog_stick_l.x, list.entries[0].state.analog_stick_l.y,
+          list.entries[0].state.analog_stick_r.x, list.entries[0].state.analog_stick_r.y);
     if (R_FAILED(rc)) {
         sdLogRc("ApplyHdlsStateList", rc);
         return mapError(rc);

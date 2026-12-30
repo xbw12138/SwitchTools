@@ -81,9 +81,23 @@ static void stickForButtons(u64 buttons, HidAnalogStickState* l, HidAnalogStickS
     l->x = l->y = r->x = r->y = 0;
     if (buttons & SWLINK_KEY_STICK_L_LEFT)  l->x = -SWLINK_STICK_FULL;
     if (buttons & SWLINK_KEY_STICK_L_RIGHT) l->x =  SWLINK_STICK_FULL;
-    /* ...Up/Down 与 R 侧同理,y 轴取负(屏幕坐标 y 向下) */
+    if (buttons & SWLINK_KEY_STICK_L_UP)    l->y =  SWLINK_STICK_FULL;   /* 注意是正 */
+    if (buttons & SWLINK_KEY_STICK_L_DOWN)  l->y = -SWLINK_STICK_FULL;
+    /* R 侧同理 */
 }
 ```
+
+**y 轴符号是正的还是负的，第一版写反了。** 依据在 borealis 自己：
+
+```cpp
+/* switch_input.cpp: updateControllerStateInner() */
+state->axes[LEFT_Y] = (float)analog_stick_l.y / (float)0x7FFF * -1.0f;
+                                        /* ^^^^ 它自己取负 */
+```
+
+既然消费端要取负，说明 **Switch 原始坐标就是 y 向下为正**。所以注入时
+`up` 写 `+0x7FFF`、`down` 写 `-0x7FFF`。写成相反的话，界面上推摇杆反而往下走
+—— 真机实测过这个反直觉的点。
 
 清位时**四个轴分量都要归零**，与 `buttons` 一起二次下发 —— 否则应用看到摇杆
 一直停在满偏位置。
