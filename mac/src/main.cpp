@@ -1,6 +1,6 @@
 /*
  * main.cpp
- * SwLink macOS 客户端:SDL2 + ImGui 界面,串流 / 文件 两个页面
+ * SwLink macOS 客户端:SDL2 + ImGui 界面,串流 / 文件 / NRO 推送 / 帮助 四页
  */
 #include <atomic>
 #include <algorithm>

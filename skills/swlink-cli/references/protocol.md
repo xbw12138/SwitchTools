@@ -1,7 +1,12 @@
 # SwLink USB 文件传输协议
 
-与串流接口共存于同一个 USB 复合设备（VID `0x16c0`、PID `0x27da`），三个接口：
-Interrupt（握手/输入）、Stream（视频/音频）、File（文件传输）。
+与串流接口共存于同一个 USB 复合设备（VID `0x16c0`、PID `0x27da`），**两个接口**
+（`usb_link.h` 的 `USB_INTF_STREAM = 0` / `USB_INTF_FILE = 1`）：
+
+- **接口 0 Stream**：EP OUT 走握手、EP IN 回视频/音频包流
+- **接口 1 File**：EP OUT 走请求、EP IN 回响应
+
+> Interrupt 端点属于 usb:ds 的内部通道，不是独立 interface。
 
 > 局域网侧：TCP `12345` 复用同一套串流握手，UDP `12346` 发现，**TCP `12347` 是独立的文件通道**
 > （连上即为裸的 FT 请求/响应流，格式与 USB 文件接口完全一致，无握手）。发现响应里
@@ -36,7 +41,7 @@ Interrupt（握手/输入）、Stream（视频/音频）、File（文件传输�
 | Delete | `SwlinkFt_Delete` | 路径（`offset` 1 = 目录递归） | 无 |
 | Rename | `SwlinkFt_Rename` | 旧路径 + 新路径 | 无 |
 | Key | `SwlinkFt_Key` | 无（`offset` = 按键位掩码） | 无 |
-| Exit | `SwlinkFt_Exit` | 无（`offset` = 系统键类型） | 无 |
+| Exit | `SwlinkFt_Exit` | 无（`offset` = 系统键类型） | 无 —— **保留位，暂无客户端入口** |
 | Launch | `SwlinkFt_Launch` | `[u16 len][路径][u16 len][args]` | 无 |
 | Touch | `SwlinkFt_Touch` | 无（`offset` = x，`size` = y） | 无 |
 

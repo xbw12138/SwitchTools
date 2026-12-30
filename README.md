@@ -14,7 +14,9 @@ USB 线或同一 Wi-Fi 连接 Switch(大气层 Atmosphere)与 macOS,实现 **游
 ```
 
 - **接口 0(串流)**:OUT 握手 / IN 复用视频+音频包流(18B 头 + payload)
-- **接口 1(文件)**:40B 请求/响应头 + payload,8 条命令(PING/LIST/STAT/READ/WRITE/MKDIR/DELETE/RENAME)
+- **接口 1(文件)**:40B 请求/响应头 + payload,**13 条命令** —— 文件类 9 条
+  (PING/LIST/STAT/READ/WRITE/STATFS/MKDIR/DELETE/RENAME) + 自动化类 4 条
+  (KEY 按键注入 / TOUCH 坐标点击 / LAUNCH 启动 NRO / EXIT 保留位)
 - **无线**:TCP `12345` 复用同一套握手与包格式;UDP `12346` 负责局域网发现;TCP `12347` 是独立的 SD 卡文件通道
 - 协议契约见 [protocol/swlink_protocol.h](protocol/swlink_protocol.h),USB VID:PID = `16C0:27DA`
 
@@ -124,15 +126,55 @@ xattr -dr com.apple.quarantine swlink-cli
 ```sh
 cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 ./build/swlink-cli --help
+```
 
+全局选项放命令**前**:`--host <IP>` 走局域网(不填则走 USB),`--port <端口>` 改文件通道端口(默认 12347)。
+
+**文件操作**(8 条):
+
+```sh
 ./build/swlink-cli ls /switch                  # 列目录
-./build/swlink-cli nro ./hbmenu.nro            # 推送到 /switch/hbmenu.nro
-./build/swlink-cli put ./payload /switch       # 上传文件或整个目录(递归)
 ./build/swlink-cli get /switch/logs ./logs     # 下载文件;目录则递归下载
+./build/swlink-cli put ./payload /switch       # 上传文件或整个目录(递归)
+./build/swlink-cli nro ./hbmenu.nro            # 推送到 /switch/hbmenu.nro
+./build/swlink-cli launch ./cloud.nro          # 推送并请求设备加载
 ./build/swlink-cli mkdir /switch/new
 ./build/swlink-cli rm /switch/old --dir
+./build/swlink-cli mv /switch/a /switch/b
 ./build/swlink-cli df                          # SD 卡容量
 ```
+
+**自动化操作**(3 条,让脚本代替手点 Switch):
+
+```sh
+# 按键注入:注入到前台应用,逗号可组合
+./build/swlink-cli key down                    # 方向键下(掌机模式无效,见下)
+./build/swlink-cli key stickl-left              # 左摇杆左 —— 掌机模式导航用这个
+./build/swlink-cli key home                     # Home 主菜单
+./build/swlink-cli key capture                  # 截图(同 shot / stickl-down)
+./build/swlink-cli key stickl-left,a            # 组合:先左移再确认
+
+# 坐标点击:x/y 为屏幕物理像素(与截图 1:1)
+./build/swlink-cli touch 640 360                # 点屏幕正中
+./build/swlink-cli touch 0.5 0.5 --norm         # 归一化写法(乘 1280x720)
+./build/swlink-cli touch 640 360 --save ./after.jpg   # 点击后拉回最新截图
+
+# 截图拉回(相册在 emuMMC,不在 SD 卡根)
+./build/swlink-cli ls /emuMMC/SD00/Nintendo/Album/2026/12/31
+./build/swlink-cli get /emuMMC/SD00/Nintendo/Album/2026/12/31/<名>.jpg ./s.jpg
+```
+
+**两个必须知道的坑**(详见 [skill 说明](skills/swlink-cli/SKILL.md)):
+
+- **掌机模式下方向键无效**:borealis 把 `HidNpadButton_Up/Down/Left/Right` 映射为
+  `None`,导航要用 `stickl-left` / `stickl-up`。而 `stickr-*` 四位被 hiddbg 的
+  `0xfffffffff00fffff` 掩码挡掉,当前无效
+- **`key` 的 bit18/19 一名两用**:`hiddbg` 把它们读作 Home / Capture,
+  `HidNpadButton` 读作左摇杆右/下。所以 `key stickl-right` 出主菜单、
+  `key stickl-down` 触发截图 —— 不是 bug,是同一位的两种语义
+
+> 三条自动化能力**只有 CLI 入口**,SwLink.app 图形界面没有对应按钮。
+> 完整按键表与验证脚本见 [skills/swlink-cli/](skills/swlink-cli/)。
 
 > swlink-cli 与 SwLink.app **不能同时占用设备**,使用前先退出 App(USB 接口是独占的)。
 
@@ -155,26 +197,36 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 ## 目录结构
 
 ```
-protocol/swlink_protocol.h   两端唯一协议契约
+protocol/swlink_protocol.h   两端唯一协议契约(13 条命令 + 按键位掩码)
 switch/                      sysmodule(devkitPro 工程)
   source/usb_link.c          usb:ds 双接口初始化与端点读写
   source/capture.c           grc:d 采集(H.264+PCM,SPS/PPS 注入)
   source/stream_server.c     握手 + 流发送(视频 main 线程,音频独立线程,USB/TCP 共用)
   source/net_server.c        无线接入:TCP 串流监听 / TCP 文件监听 / UDP 设备发现
-  source/file_server.c       SD 卡文件服务(原生 fs IPC,无堆)
+  source/file_server.c       SD 卡文件服务 + 按键/触摸注入(hiddbg,原生 fs IPC,无堆)
   source/main.c              入口,2MB 静态堆,拉起各线程
   Makefile / swlink.json     构建配置(title id 00FF0000A53B5A57)
 mac/                         macOS 客户端(CMake 工程)
+  setup.sh                   装 brew 依赖 + 编译内置精简 ffmpeg
+  CMakeLists.txt             两个 target:swlink(.app) 与 swlink-cli
   src/link.hpp               传输层抽象接口(StreamClient/FileClient 只依赖它)
-  src/usb_link.cpp           libusb 连接/握手/端点读写
-  src/net_link.cpp           Wi-Fi:TCP 连接、局域网发现,复用同一套包协议
-  src/stream_client.cpp      流拆包线程
-  src/video_decoder.cpp      FFmpeg H.264 解码 -> SDL YUV 纹理
-  src/audio_output.cpp       SDL 音频队列(积压 0.5s 丢旧,支持静音)
-  src/file_client.cpp        文件传输协议客户端
-  src/main.cpp               ImGui 界面(串流/文件/帮助 三页)
+  src/usb_link.cpp/.hpp      libusb 连接/握手/端点读写
+  src/net_link.cpp/.hpp      Wi-Fi:TCP 连接、局域网发现,复用同一套包协议
+  src/stream_client.cpp/.hpp 流拆包线程
+  src/video_decoder.cpp/.hpp FFmpeg H.264 解码 -> SDL YUV 纹理
+  src/audio_output.cpp/.hpp  SDL 音频队列(积压 0.5s 丢旧,支持静音)
+  src/file_client.cpp/.hpp   文件传输协议客户端(含 key/touch/launch 封装)
+  src/cli.cpp                命令行工具:文件操作 + 按键/触摸注入 + NRO 启动
+  src/main.cpp               ImGui 界面(串流/文件/NRO 推送/帮助 四页)
   macos/Info.plist           App 包元信息
   macos/AppIcon.icns         应用图标
   scripts/bundle_app.sh      把依赖库打进 .app 并做本地签名
+skills/swlink-cli/           Agent skill:完整使用教程与能力边界
+  SKILL.md                   前置条件、命令表、按键表、已知限制、排错速查
+  references/automation.md   按键/触摸实现机制、位语义撞位、系统键能力边界
+  references/protocol.md     协议细节与关键约束
+  references/troubleshooting.md
+  scripts/keys-test.sh       27 项按键注入验证(真机跑通)
+  scripts/smoke-test.sh      文件传输冒烟测试
 dist/                        预编译发行包(sysmodule zip / macOS App / CLI)
 ```

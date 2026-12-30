@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# swlink-cli 按键注入验证:逐个注入 24 个按键并核对位掩码
+# swlink-cli 按键注入验证:逐个注入 27 项按键并核对位掩码
+# (24 个按键位 + home/capture/shot 三个撞位别名)
 #
 # 用法: scripts/keys-test.sh [--host <IP>] [swlink-cli 路径]
 # 例:   scripts/keys-test.sh --host 192.168.31.164

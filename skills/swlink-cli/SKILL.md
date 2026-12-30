@@ -86,7 +86,7 @@ cd switch && make                # 产物: switch/swlink.nsp
 |---|---|
 | `key <按键>[,<按键>…]` | 注入按键到前台应用，逗号可组合（如 `key down,a`） |
 | `touch <x> <y>` | 注入坐标点击（默认屏幕物理像素；`--norm` 当 0-1 归一化值；`--save <路径>` 点击后拉回截图） |
-| `launch <本地.nro> [参数]` | 推送 NRO 并请求设备加载，免进 hbmenu |
+| `launch <本地.nro> [参数]` | 推送 NRO 并请求设备加载。**实测 `envSetNextLoad` 返回 `0x1159`**，推送有效但启动仍需进 hbmenu —— 详见 `references/automation.md` |
 
 ### 按键名
 
@@ -190,7 +190,7 @@ $CLI touch 640 360 --save ./after.jpg # 点击后把最新截图拉到本地
 ```sh
 CLI="./mac/build/swlink-cli --host 192.168.31.164"
 
-# 构建 → 推送 → 启动(免进 hbmenu)
+# 构建 → 推送(envSetNextLoad 当前返回 0x1159,启动仍需进 hbmenu)
 $CLI launch ./cloud.nro
 
 # 界面导航:下移两项后确认(注意 stickl-down 是截图,导航别用它)
