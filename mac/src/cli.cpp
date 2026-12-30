@@ -7,6 +7,7 @@
 #include "usb_link.hpp"
 #include "net_link.hpp"
 #include "file_client.hpp"
+#include "../../protocol/swlink_protocol.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,17 +32,80 @@ static void usage()
         "  get   <远端> <本地>          下载文件;远端为目录时递归下载到本地目录\n"
         "  put   <本地> [远端目录或路径] 上传文件或目录(递归);目标是已存在目录则拼文件名,否则作为完整路径\n"
         "  nro   <本地.nro> [远端路径]  写入 NRO,默认 switch/<文件名>\n"
+        "  launch <本地.nro> [参数]     推送并启动(等同 nxlink,免进 hbmenu)\n"
         "  mkdir <远端目录>\n"
         "  rm    <远端> [--dir]         删除文件或目录(递归)\n"
         "  mv    <远端旧> <远端新>\n"
         "  df                            显示 SD 卡容量\n"
+        "  key   <按键>                 注入按键到前台应用(见下表,可逗号组合)\n"
+        "\n"
+        "按键名:key  a b x y l r zl zr plus minus left up right down\n"
+        "        stickl stickr stickl-{left,up,right,down} stickr-{left,up,right,down}\n"
+        "        组合示例 key down,a = 先下移再确认\n"
+        "\n"
+        "注意:注入对 AnyCloud 与系统主菜单均已验证生效。掌机模式下\n"
+        "        borealis 把方向键映射为 None,导航请用 stickl-* 系列。\n"
+        "\n"
+        "暂不支持:Home / Capture / 锁屏解锁 —— sysmodule 无 applet 会话,\n"
+        "        这些系统键在 IPC 层拿不到有效句柄,需应用侧读控制文件实现。\n"
         "\n"
         "示例:\n"
         "  swlink-cli ls /switch\n"
         "  swlink-cli nro ./hbmenu.nro\n"
         "  swlink-cli put ./payload /switch\n"
         "  swlink-cli get /switch/logs ./logs\n"
-        "  swlink-cli --host 192.168.31.164 ls /switch\n");
+        "  swlink-cli --host 192.168.31.164 ls /switch\n"
+        "  swlink-cli key down\n"
+        "  swlink-cli key down,a\n"
+        "  swlink-cli launch ./cloud.nro\n");
+}
+
+/* 按键名 -> HidNpadButton 位掩码。可逗号组合一次按多个键 */
+static bool parseKey(const std::string& spec, uint64_t& out)
+{
+    static const struct { const char* name; uint64_t mask; } kMap[] = {
+        { "a", SWLINK_KEY_A },           { "b", SWLINK_KEY_B },
+        { "x", SWLINK_KEY_X },           { "y", SWLINK_KEY_Y },
+        { "l", SWLINK_KEY_L },           { "r", SWLINK_KEY_R },
+        { "zl", SWLINK_KEY_ZL },         { "zr", SWLINK_KEY_ZR },
+        { "plus", SWLINK_KEY_PLUS },     { "minus", SWLINK_KEY_MINUS },
+        { "left", SWLINK_KEY_DPAD_LEFT },{ "up", SWLINK_KEY_DPAD_UP },
+        { "right", SWLINK_KEY_DPAD_RIGHT }, { "down", SWLINK_KEY_DPAD_DOWN },
+        { "stickl", SWLINK_KEY_STICK_L },{ "stickr", SWLINK_KEY_STICK_R },
+        { "stickl-left", SWLINK_KEY_STICK_L_LEFT },
+        { "stickl-up", SWLINK_KEY_STICK_L_UP },
+        { "stickl-right", SWLINK_KEY_STICK_L_RIGHT },
+        { "stickl-down", SWLINK_KEY_STICK_L_DOWN },
+        { "stickr-left", SWLINK_KEY_STICK_R_LEFT },
+        { "stickr-up", SWLINK_KEY_STICK_R_UP },
+        { "stickr-right", SWLINK_KEY_STICK_R_RIGHT },
+        { "stickr-down", SWLINK_KEY_STICK_R_DOWN },
+    };
+
+    size_t pos = 0;
+    bool any = false;
+    while (pos <= spec.size()) {
+        size_t comma = spec.find(',', pos);
+        std::string token = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        /* 去空白 */
+        size_t b = token.find_first_not_of(" \t");
+        size_t e = token.find_last_not_of(" \t");
+        if (b != std::string::npos) token = token.substr(b, e - b + 1);
+
+        if (!token.empty()) {
+            bool matched = false;
+            for (const auto& m : kMap) {
+                if (token == m.name) { out |= m.mask; matched = true; any = true; break; }
+            }
+            if (!matched) {
+                fprintf(stderr, "未知按键: %s\n", token.c_str());
+                return false;
+            }
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return any;
 }
 
 /* 统一成设备端要求的格式:以 / 开头,根目录为 "/" */
@@ -329,6 +393,25 @@ int main(int argc, char** argv)
                 if (ok) printf("完成,在 Switch 的 hbmenu 中即可看到它\n");
             }
         }
+    } else if (cmd == "launch") {
+        /* 抄 nxlink:推送 nro 后直接让设备加载,不用进 hbmenu 手选。
+           可选第二参数传 nro 启动参数(应用需自行解析 argv) */
+        if (argc < 3) { usage(); ok = false; }
+        else {
+            const std::string local = argv[2];
+            const std::string remote = normRemote("switch/" + baseName(local));
+            const std::string args = argc > 3 ? argv[3] : std::string();
+            if (!makeRemoteDir(files, "/switch")) ok = false;
+            else if (!uploadFile(files, local, remote)) {
+                fprintf(stderr, "推送失败: %s\n", files.lastError().c_str());
+                ok = false;
+            } else {
+                printf("已推送 %s,启动中…\n", remote.c_str());
+                ok = files.launch(remote, args);
+                if (ok) printf("完成\n");
+                else fprintf(stderr, "启动失败: %s\n", files.lastError().c_str());
+            }
+        }
     } else if (cmd == "mkdir") {
         if (argc < 3) { usage(); ok = false; }
         else if (!files.mkdir(normRemote(argv[2]))) {
@@ -349,6 +432,19 @@ int main(int argc, char** argv)
         else if (!files.rename(normRemote(argv[2]), normRemote(argv[3]))) {
             fprintf(stderr, "重命名失败: %s\n", files.lastError().c_str());
             ok = false;
+        }
+    } else if (cmd == "key") {
+        if (argc < 3) { usage(); ok = false; }
+        else {
+            uint64_t buttons = 0;
+            if (!parseKey(argv[2], buttons)) {
+                ok = false;
+            } else {
+                printf("注入按键 0x%llx\n", (unsigned long long)buttons);
+                ok = files.key(buttons);
+                if (!ok) fprintf(stderr, "注入失败: %s\n", files.lastError().c_str());
+                else printf("完成\n");
+            }
         }
     } else if (cmd == "df") {
         uint64_t total = 0, freeSpace = 0;

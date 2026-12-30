@@ -35,6 +35,11 @@ public:
     bool remove(const std::string& path, bool isDir);
     bool rename(const std::string& oldPath, const std::string& newPath);
 
+    /* 注入一次按键到前台应用(buttons = SWLINK_KEY_* 位掩码) */
+    bool key(uint64_t buttons);
+    /* 启动 nro:envSetNextLoad 写「下一次加载」提示,由 loader 消费 */
+    bool launch(const std::string& remotePath, const std::string& args);
+
     /* 取消标志:置 true 后分块循环会在下一个块检查时退出 */
     void setCancelFlag(std::atomic<bool>* flag) { cancel_ = flag; }
     bool cancelled() const { return cancel_ && cancel_->load(); }

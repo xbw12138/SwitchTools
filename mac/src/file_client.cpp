@@ -277,3 +277,22 @@ bool FileClient::rename(const std::string& oldPath, const std::string& newPath)
     std::vector<uint8_t> out;
     return request(SwlinkFt_Rename, 0, 0, payload, out);
 }
+
+bool FileClient::key(uint64_t buttons)
+{
+    std::vector<uint8_t> out;
+    /* 按键走 offset 字段:位掩码最大 20 位,64 位空间充裕且无需解析 payload */
+    return request(SwlinkFt_Key, buttons, 0, {}, out);
+}
+
+bool FileClient::launch(const std::string& remotePath, const std::string& args)
+{
+    /* payload = [u16 len][path][u16 len][args];args 为空时写 0 长度 */
+    std::vector<uint8_t> payload = packPath(remotePath);
+    std::vector<uint8_t> ap = packPath(args);
+    /* packPath 对空串会返回 2 字节(len=0),直接追加即符合协议 */
+    payload.insert(payload.end(), ap.begin(), ap.end());
+
+    std::vector<uint8_t> out;
+    return request(SwlinkFt_Launch, 0, 0, payload, out);
+}

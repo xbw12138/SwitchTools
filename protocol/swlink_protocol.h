@@ -124,7 +124,52 @@ typedef enum {
     SwlinkFt_Delete = 6, /* offset 低 1 位: 1 = 递归删除目录 */
     SwlinkFt_Rename = 7, /* payload: [u16 len][旧路径][u16 len][新路径] */
     SwlinkFt_StatFs = 8, /* 请求 payload: 路径;响应 payload: [u64 total][u64 free] */
+    SwlinkFt_Key    = 9, /* 注入按键:offset = SwlinkKey 位掩码,payload 为空 */
+    SwlinkFt_Exit   = 10,/* 系统键:offset = SwlinkSystemKey,payload 为空 */
+    SwlinkFt_Launch = 11,/* 启动 nro:请求 payload = [u16 len][路径][u16 len][args] */
 } SwlinkFtCmd;
+
+/* SwlinkFt_Key 的按键位掩码,与 libnx HidNpadButton 完全一致
+   (设备端拿到后原样透传给 hid,不做位映射,故此处顺序不可改动) */
+enum {
+    SWLINK_KEY_A            = 1ULL << 0,
+    SWLINK_KEY_B            = 1ULL << 1,
+    SWLINK_KEY_X            = 1ULL << 2,
+    SWLINK_KEY_Y            = 1ULL << 3,
+    SWLINK_KEY_STICK_L      = 1ULL << 4,
+    SWLINK_KEY_STICK_R      = 1ULL << 5,
+    SWLINK_KEY_L            = 1ULL << 6,
+    SWLINK_KEY_R            = 1ULL << 7,
+    SWLINK_KEY_ZL           = 1ULL << 8,
+    SWLINK_KEY_ZR           = 1ULL << 9,
+    SWLINK_KEY_PLUS         = 1ULL << 10,
+    SWLINK_KEY_MINUS        = 1ULL << 11,
+    SWLINK_KEY_DPAD_LEFT    = 1ULL << 12,
+    SWLINK_KEY_DPAD_UP      = 1ULL << 13,
+    SWLINK_KEY_DPAD_RIGHT   = 1ULL << 14,
+    SWLINK_KEY_DPAD_DOWN    = 1ULL << 15,
+    SWLINK_KEY_STICK_L_LEFT = 1ULL << 16,
+    SWLINK_KEY_STICK_L_UP   = 1ULL << 17,
+    SWLINK_KEY_STICK_L_RIGHT= 1ULL << 18,
+    SWLINK_KEY_STICK_L_DOWN = 1ULL << 19,
+    SWLINK_KEY_STICK_R_LEFT = 1ULL << 20,
+    SWLINK_KEY_STICK_R_UP   = 1ULL << 21,
+    SWLINK_KEY_STICK_R_RIGHT= 1ULL << 22,
+    SWLINK_KEY_STICK_R_DOWN = 1ULL << 23,
+};
+
+/* SwlinkFt_Exit 系统键:五种 sysmodule 实现全部无效(applet 会话缺失、
+   手柄高位被忽略、hidsys 无人消费、SleepButton 无效句柄、pmshell 卡死),
+   保留命令位以免协议回退,设备端当前直接回 OK 不做动作。
+   退出改由应用侧读控制文件实现。 */
+enum {
+    SWLINK_SYSKEY_HOME_SHORT = 1,
+    SWLINK_SYSKEY_HOME_LONG  = 2,
+    SWLINK_SYSKEY_POWER_SHORT= 3,
+    SWLINK_SYSKEY_POWER_LONG = 4,
+    SWLINK_SYSKEY_SHUTDOWN   = 5,
+    SWLINK_SYSKEY_CAPTURE    = 6,
+};
 
 /* 40 字节,请求与响应共用;响应中 status 非 0 即失败 */
 typedef struct {
@@ -151,6 +196,7 @@ enum {
     SWLINK_FT_ERR_BAD_REQUEST = 2,
     SWLINK_FT_ERR_NOT_FOUND   = 3,
     SWLINK_FT_ERR_PATH_TOO_LONG = 4,
+    SWLINK_FT_ERR_UNSUPPORTED = 5, /* 设备端未初始化对应服务(sysmodule 无 applet 会话等) */
 };
 
 #ifdef __cplusplus

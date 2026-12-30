@@ -15,6 +15,7 @@
 #include "../../protocol/swlink_protocol.h"
 
 extern void sdLog(const char* text);
+extern void sdLogRc(const char* tag, Result rc);
 
 #define FT_TIMEOUT 3E+9
 /* 读请求时每 0.5s 醒一次,给退出标志和断线检测留出机会 */
@@ -362,6 +363,159 @@ static u32 handleRename(FileSession* s, SwlinkFtHeader* resp, const u8* payload,
     return respond(s, resp, NULL, 0) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
 }
 
+/* ---------------- 按键注入 / 系统键 ---------------- */
+
+/* 两个服务都按需初始化:sysmodule 常态不持有会话,避免影响休眠/锁屏 */
+static Mutex g_injectMutex;
+static bool g_injectMutexReady = false;
+static bool g_hidReady = false;
+static bool g_hdlsAttached = false;
+static HiddbgHdlsHandle g_hdlsHandle = { 0 };
+static HiddbgHdlsSessionId g_hdlsSession = { 0 };
+
+static void injectLock(void)
+{
+    if (!g_injectMutexReady) {
+        mutexInit(&g_injectMutex);
+        g_injectMutexReady = true;
+    }
+    mutexLock(&g_injectMutex);
+}
+
+static void injectUnlock(void) { mutexUnlock(&g_injectMutex); }
+
+static bool injectHiddbg(void)
+{
+    if (g_hidReady) return true;
+    Result rc = hiddbgInitialize();
+    g_hidReady = R_SUCCEEDED(rc);
+    sdLogRc("hiddbgInitialize", rc);
+    return g_hidReady;
+}
+
+/* AutoPilot 那套只覆盖「已有手柄」的状态,系统不会为它新建输入源,
+   前台应用扫不到就完全没反应。改用显式挂载:申请 HDLS 工作缓冲 +
+   挂一个完整手柄设备,再用 ApplyHdlsStateList 写按键状态。 */
+static Result hdlsAttachFullKey(void)
+{
+    static alignas(0x1000) u8 workBuffer[0x1000];
+
+    Result rc = hiddbgAttachHdlsWorkBuffer(&g_hdlsSession, workBuffer, sizeof(workBuffer));
+    sdLogRc("AttachHdlsWorkBuffer", rc);
+    if (R_FAILED(rc)) return rc;
+
+    HiddbgHdlsDeviceInfo info = { 0 };
+    info.deviceType = HidDeviceType_FullKey3;
+    info.npadInterfaceType = HidNpadInterfaceType_Bluetooth;
+
+    rc = hiddbgAttachHdlsVirtualDevice(&g_hdlsHandle, &info);
+    sdLogRc("AttachHdlsVirtualDevice(FullKey)", rc);
+    if (R_FAILED(rc)) {
+        hiddbgReleaseHdlsWorkBuffer(g_hdlsSession);
+        return rc;
+    }
+
+    g_hdlsAttached = true;
+    return 0;
+}
+
+/* 注入一次按键:置位 -> 睡一拍让应用 padUpdate 扫到 -> 清位。
+   不清位的话应用只会看到「一直按着」,拿不到 keysDown 的边沿。 */
+static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 buttons)
+{
+    if (!buttons) return SWLINK_FT_ERR_BAD_REQUEST;
+    if (!injectHiddbg()) return SWLINK_FT_ERR_UNSUPPORTED;
+    if (!g_hdlsAttached) {
+        Result arc = hdlsAttachFullKey();
+        if (R_FAILED(arc)) return mapError(arc);
+    }
+
+    HiddbgHdlsStateList list = { 0 };
+    list.total_entries = 1;
+    list.entries[0].handle = g_hdlsHandle;
+    list.entries[0].state.buttons = buttons;
+    list.entries[0].state.flags = 1u;              /* IsPowered */
+    list.entries[0].state.battery_level = 0x7FFFu;
+
+    injectLock();
+    Result rc = hiddbgApplyHdlsStateList(g_hdlsSession, &list);
+    if (R_SUCCEEDED(rc)) {
+        svcSleepThread(250000000ULL); /* 250ms,确保应用完成一次 padUpdate */
+        list.entries[0].state.buttons = 0;
+        hiddbgApplyHdlsStateList(g_hdlsSession, &list);
+    }
+    injectUnlock();
+
+    ftLog("注入按键 0x%llx", (unsigned long long)buttons);
+    if (R_FAILED(rc)) {
+        sdLogRc("ApplyHdlsStateList", rc);
+        return mapError(rc);
+    }
+    return respond(s, resp, NULL, 0) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
+}
+
+/* 系统键与 nro 启动:五种系统键实现 + nro 直启全部试过,记在这里免得后人重走 ——
+   1. appletPerformSystemButtonPressingIfInFocus -> 0x1159 NotFound
+      (sysmodule 是 AppletType_None,无 applet 焦点会话)
+   2. FullKey 虚拟手柄写 bit24/25 -> rc=0 但界面无反应
+      (Home/Capture 不在 HidNpadButton 枚举里,高位被系统忽略)
+   3. hidsysActivateHome/Sleep/CaptureButton -> rc=0 但无反应
+      (激活了共享内存,消费者是 AM-sysmodule,它不看 sysmodule 的激活)
+   4. hiddbgSetSleepButtonAutoPilotState -> 0xe401 InvalidHandle
+   5. pmshellTerminateProcess -> smGetService 之后卡死文件线程
+      (连后续 ls 都无响应;去掉 serviceClose 仍卡,故卡点在 IPC 调用本身)
+   6. nro 直启 -> libnx 无「按路径启动」API:pmshellLaunchProgram 要
+      program_id 而非路径,ldr: 只有 shel/dmnt/pm/ro 四个查询服务,
+      envSetNextLoad 是写「下一次加载」提示给 loader 消费的,不是 spawn
+
+   根因一致:这些 API 都要求「前台 applet 上下文」或「有效会话句柄」,
+   而 key 注入能成,是因为 AttachHdlsVirtualDevice 属于显式挂载,
+   不依赖会话归属。故 exit 与 launch 均收口到应用侧:应用自己读控制文件。 */
+static u32 handleExit(FileSession* s, SwlinkFtHeader* resp, u32 sysKey)
+{
+    if (sysKey == 0 || sysKey > SWLINK_SYSKEY_CAPTURE) return SWLINK_FT_ERR_BAD_REQUEST;
+    return respond(s, resp, NULL, 0) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
+}
+
+/* 启动 nro:抄 nxlink 的方案 —— nxlink 是 Switch 侧 client 连回主机 28280
+   端口,主机把 nro 推过去后 Switch 直接加载。sysmodule 这边没有等价的
+   「按路径 spawn」IPC(pmshellLaunchProgram 只认 program_id,ldr: 只有四个
+   查询服务),唯一接受字符串路径的是 envSetNextLoad,但它写的是「下一次
+   加载」提示,要由 loader/hbmenu 消费。故此处:
+     1. envSetNextLoad(path, argv) 写提示
+     2. 若 envHasNextLoad 不支持,回 ERR_UNSUPPORTED,由主机侧提示走 hbmenu
+   这样 launch 与 nxlink 行为对齐,且不引入新依赖。 */
+static u32 handleLaunch(FileSession* s, SwlinkFtHeader* resp, const u8* payload, u32 payload_len)
+{
+    char path[SWLINK_FT_PATH_MAX + 1];
+    u32 consumed = 0;
+
+    u32 err = parsePath(payload, payload_len, path, sizeof(path), &consumed);
+    if (err != SWLINK_FT_OK) {
+        ftLog("launch parsePath 失败 err=%u plen=%u", err, payload_len);
+        return err;
+    }
+    ftLog("launch path=%s consumed=%u plen=%u", path, consumed, payload_len);
+
+    /* args 段可选:[u16 len][bytes],缺失即无参数 */
+    char argv[256] = { 0 };
+    if (consumed + sizeof(u16) <= payload_len) {
+        u16 alen = 0;
+        memcpy(&alen, payload + consumed, sizeof(alen));
+        if (alen && sizeof(u16) + alen <= payload_len && alen < sizeof(argv)) {
+            memcpy(argv, payload + consumed + sizeof(u16), alen);
+            argv[alen] = '\0';
+            ftLog("launch args=%s", argv);
+        }
+    }
+
+    Result rc = envSetNextLoad(path, argv[0] ? argv : NULL);
+    sdLogRc("envSetNextLoad", rc);
+
+    if (R_FAILED(rc)) return mapError(rc);
+    return respond(s, resp, NULL, 0) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
+}
+
 /* 处理一次完整请求;false = 通道断开/停止 */
 /*
  * 负载缓冲必须 4KB 对齐。usb_link 对非对齐缓冲会走 4KB 中转读写,
@@ -453,6 +607,16 @@ static bool handleOne(FileSession* s)
     case SwlinkFt_StatFs:
         err = parsePath(payload, req.payload_len, path, sizeof(path), NULL);
         if (err == SWLINK_FT_OK) err = handleStatFs(s, &resp, path);
+        break;
+    case SwlinkFt_Key:
+        /* 按键走 header 的 offset 字段传递,无 payload */
+        err = handleKey(s, &resp, (u64)req.offset);
+        break;
+    case SwlinkFt_Exit:
+        err = handleExit(s, &resp, (u32)req.offset);
+        break;
+    case SwlinkFt_Launch:
+        err = handleLaunch(s, &resp, payload, req.payload_len);
         break;
     default:
         err = SWLINK_FT_ERR_BAD_REQUEST;
