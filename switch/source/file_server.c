@@ -401,8 +401,19 @@ static Result hdlsAttachFullKey(void)
 {
     static alignas(0x1000) u8 workBuffer[0x1000];
 
+    /* 重挂前必须先卸掉上一轮的设备和缓冲。两者是独立的资源:
+       DetachHdlsVirtualDevice 只释放设备,不释放 AttachHdlsWorkBuffer
+       拿到的工作缓冲。漏掉后者,每次重挂就少一块,几十个按键后
+       耗尽资源,挂载返回 0xf59(ErrOutOfResource),按键全线失灵。
+       只在已挂载时才释放 —— 首次进来 g_hdlsSession 还是 {0},
+       拿它去 Release 是个无效会话 */
+    if (g_hdlsAttached) {
+        hiddbgDetachHdlsVirtualDevice(g_hdlsHandle);
+        hiddbgReleaseHdlsWorkBuffer(g_hdlsSession);
+        g_hdlsAttached = false;
+    }
+
     Result rc = hiddbgAttachHdlsWorkBuffer(&g_hdlsSession, workBuffer, sizeof(workBuffer));
-    sdLogRc("AttachHdlsWorkBuffer", rc);
     if (R_FAILED(rc)) return rc;
 
     HiddbgHdlsDeviceInfo info = { 0 };
@@ -410,8 +421,6 @@ static Result hdlsAttachFullKey(void)
     info.npadInterfaceType = HidNpadInterfaceType_Bluetooth;
 
     rc = hiddbgAttachHdlsVirtualDevice(&g_hdlsHandle, &info);
-    ftLog("AttachHdlsVirtualDevice(FullKey3)");
-    sdLogRc("AttachHdlsVirtualDevice", rc);
     if (R_FAILED(rc)) {
         hiddbgReleaseHdlsWorkBuffer(g_hdlsSession);
         return rc;
@@ -444,7 +453,10 @@ static u64 hdlsButtonsFor(u64 keys)
 
 /* y 轴符号取自 Switch 原始约定:向下为正。borealis 读的时候会自己取负
    (switch_input.cpp 的 `analog_stick_l.y / 0x7FFF * -1.0f`),所以这里
-   up 必须写正、down 写负,否则界面上推摇杆反而往下走 —— 真机实测过。 */
+   up 必须写正、down 写负,否则界面上推摇杆反而往下走 —— 真机实测过。
+
+   八方向名(stickl-right 等)一律写满量程。要幅度就得走 handleStick:
+   满量程等于永远在冲刺,轻推慢走做不到。 */
 static void stickForButtons(u64 keys, HidAnalogStickState* l, HidAnalogStickState* r)
 {
     l->x = l->y = r->x = r->y = 0;
@@ -458,15 +470,72 @@ static void stickForButtons(u64 keys, HidAnalogStickState* l, HidAnalogStickStat
     if (keys & SWLINK_KEY_STICK_R_DOWN)  r->y = -SWLINK_STICK_FULL;
 }
 
-static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 keys)
+/* 摇杆模拟量注入:payload = [s32 lx][s32 ly][s32 rx][s32 ry],四个都是
+   -0x7FFF..0x7FFF。与 handleKey 共用挂载逻辑与模式语义(脉冲/按住/释放),
+   区别只在写的是任意幅度而非八方向满量程。
+
+   为什么单独一条命令:handleKey 的 offset 已被位掩码占满,四个 s32 塞不进去;
+   而幅度是协议层能力,CLI 的脚本绕不过去 —— 所以它进 CLI,编排逻辑不进。 */
+static u32 handleStick(FileSession* s, SwlinkFtHeader* resp, u32 mode,
+                       s32 lx, s32 ly, s32 rx, s32 ry)
 {
-    if (!keys) return SWLINK_FT_ERR_BAD_REQUEST;
     if (!injectHiddbg()) return SWLINK_FT_ERR_UNSUPPORTED;
+    if (lx < -SWLINK_STICK_FULL || lx > SWLINK_STICK_FULL ||
+        ly < -SWLINK_STICK_FULL || ly > SWLINK_STICK_FULL ||
+        rx < -SWLINK_STICK_FULL || rx > SWLINK_STICK_FULL ||
+        ry < -SWLINK_STICK_FULL || ry > SWLINK_STICK_FULL)
+        return SWLINK_FT_ERR_BAD_REQUEST;
+
+    injectLock();
     if (!g_hdlsAttached) {
-        Result arc = hdlsAttachFullKey();
-        if (R_FAILED(arc)) return mapError(arc);
+        Result a = hdlsAttachFullKey();
+        if (R_FAILED(a)) {
+            sdLogRc("挂载失败", a);
+            injectUnlock();
+            return mapError(a);
+        }
     }
 
+    HiddbgHdlsStateList list = { 0 };
+    list.total_entries = 1;
+    list.entries[0].handle = g_hdlsHandle;
+    list.entries[0].state.flags = 1u;
+    list.entries[0].state.battery_level = 0x7FFFu;
+    list.entries[0].state.analog_stick_l.x = lx;
+    list.entries[0].state.analog_stick_l.y = ly;
+    list.entries[0].state.analog_stick_r.x = rx;
+    list.entries[0].state.analog_stick_r.y = ry;
+
+    Result rc = hiddbgApplyHdlsStateList(g_hdlsSession, &list);
+    if (R_FAILED(rc)) g_hdlsAttached = false;   /* 会话失效,下次重挂 */
+    injectUnlock();
+
+    ftLog("注入摇杆 L(%d,%d) R(%d,%d)", lx, ly, rx, ry);
+    if (R_FAILED(rc)) return mapError(rc);
+    return respond(s, resp, NULL, 0) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
+}
+
+/* 清位线程:按下之后睡 250ms 再清位,这 250ms 不能占着文件线程 ——
+   否则按键期间 ls/put 全部排队等待,主机侧看到的往返就是 250ms 起步。
+   拆出来后 handleKey 只写一次共享内存就返回,清位由这里补。
+
+   后来的键直接覆盖前一次未清位的值,不进队列:应用只关心按下/抬起的
+   边沿,覆盖等于「前一键提前抬起 + 这一键按下」,语义正确。 */
+static alignas(0x1000) u8 clearStack[0x4000];  /* 清位线程栈 16KB */
+static Thread g_clearThread;
+static bool g_clearRunning = false;
+static volatile u64 g_heldMask = 0;    /* KeyDown 持续按住,KeyUp 才释放 */
+static volatile u64 g_pulseMask = 0;   /* 脉冲键,约 250ms 后自动释放 */
+/* 触摸抬起同理:handleTouch 只送 Start 就返回,End 由这里补。
+   TouchScreen 与 HDLS 是两套状态通道,故不能复用 g_pulseMask */
+static volatile bool g_touchPending = false;
+static u32 g_touchX = 0, g_touchY = 0;
+
+/* 构造并应用一次 HDLS 状态。调用方必须已持 injectLock。
+   返回 Result:失败时由调用方决定是否回错误码,而不是让断言炸掉整个
+   sysmodule —— auto 循环会高频调到这里,hiddbg 偶发失败是可能的 */
+static Result applyHdlsState(u64 keys, const char* tag)
+{
     HiddbgHdlsStateList list = { 0 };
     list.total_entries = 1;
     list.entries[0].handle = g_hdlsHandle;
@@ -476,30 +545,114 @@ static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 keys)
     list.entries[0].state.flags = 1u;              /* IsPowered */
     list.entries[0].state.battery_level = 0x7FFFu;
 
-    /* 连模拟量一起记,且必须在清位之前 —— 记在之后的话四个轴分量已被
-       归零,日志全是 L(0,0),看不出到底写了什么 */
-    ftLog("注入按键 0x%llx 按钮 0x%llx L(%d,%d) R(%d,%d)", (unsigned long long)keys,
+    ftLog("%s 0x%llx 按钮 0x%llx L(%d,%d) R(%d,%d)", tag, (unsigned long long)keys,
           (unsigned long long)list.entries[0].state.buttons,
           list.entries[0].state.analog_stick_l.x, list.entries[0].state.analog_stick_l.y,
           list.entries[0].state.analog_stick_r.x, list.entries[0].state.analog_stick_r.y);
 
-    injectLock();
     Result rc = hiddbgApplyHdlsStateList(g_hdlsSession, &list);
-    if (R_SUCCEEDED(rc)) {
-        svcSleepThread(250000000ULL); /* 250ms,确保应用完成一次 padUpdate */
-        list.entries[0].state.buttons = 0;
-        list.entries[0].state.analog_stick_l.x = 0;
-        list.entries[0].state.analog_stick_l.y = 0;
-        list.entries[0].state.analog_stick_r.x = 0;
-        list.entries[0].state.analog_stick_r.y = 0;
-        hiddbgApplyHdlsStateList(g_hdlsSession, &list);
+    if (R_FAILED(rc))
+        sdLogRc("ApplyHdlsStateList", rc);
+    return rc;
+}
+
+/* 清位线程:等 250ms 让应用完成一次 padUpdate,然后写「只剩持续按住的部分」。
+   必须在锁外睡 —— 持锁睡的话 handleKey 与所有文件操作都要排队等这把锁,
+   auto 每 40ms 发一次键,锁几乎永不被释放,文件通道就被饿死。
+
+   醒来后要重新取一次 g_hdlsAttached:睡眠期间 handleKey 可能已经因会话
+   失效而 detach + 重新 attach,拿着旧句柄写状态会失败 */
+static void clearHoldThread(void* arg)
+{
+    (void)arg;
+
+    while (g_clearRunning) {
+        /* 20ms 轮询:清位本身不急,但也不该让「按着」持续太久 ——
+           应用侧 padUpdate 约 60Hz,超过几百毫秒就会被当成连按 */
+        svcSleepThread(20000000ULL);
+
+        if (!g_pulseMask && !g_touchPending) continue;
+
+        if (g_pulseMask) {
+            mutexLock(&g_injectMutex);
+            g_pulseMask = 0;
+            mutexUnlock(&g_injectMutex);
+
+            svcSleepThread(250000000ULL);
+
+            injectLock();
+            if (g_hdlsAttached) {
+                Result arc = applyHdlsState(g_heldMask, "脉冲释放");
+                if (R_FAILED(arc)) {
+                    /* 会话失效,交回 handleKey 去重新挂载 */
+                    sdLogRc("脉冲释放失败,待下次按键重挂", arc);
+                    g_hdlsAttached = false;
+                }
+            }
+            injectUnlock();
+        }
+
+        if (g_touchPending) {
+            g_touchPending = false;
+            HidTouchState st = { 0 };
+            st.finger_id  = 0;
+            st.x          = g_touchX;
+            st.y          = g_touchY;
+            st.delta_time = 0;
+            st.attributes = HidTouchAttribute_End;
+            injectLock();
+            hiddbgSetTouchScreenAutoPilotState(&st, 1);
+            injectUnlock();
+        }
     }
+}
+
+/* Key 命令的 size 字段作为「模式」:
+   0 = 脉冲(默认,250ms 自动放);1 = 按下保持;2 = 抬起释放 */
+enum { KEY_MODE_PULSE = 0, KEY_MODE_DOWN = 1, KEY_MODE_UP = 2 };
+
+static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 keys, u32 mode)
+{
+    if (!keys) return SWLINK_FT_ERR_BAD_REQUEST;
+    if (!injectHiddbg()) return SWLINK_FT_ERR_UNSUPPORTED;
+
+    injectLock();
+    Result arc;
+
+    /* 只在没挂载时才挂载,常态复用会话。
+       曾试过「每次按键都 detach + attach」,治好了会话静默失效,却引入
+       一个新泄漏:hdlsAttachFullKey 每次都 AttachHdlsWorkBuffer,而
+       hiddbgDetachHdlsVirtualDevice 只卸设备、不释放工作缓冲。几十个按键
+       之后资源耗尽,后续挂载全部返回 0xf59(ErrOutOfResource),按键全线失灵。
+       现在把「会话是否还有效」交给 applyHdlsStateList 的返回值判断:
+       它失败才重挂,重挂前先释放旧工作缓冲 */
+    if (!g_hdlsAttached) {
+        Result a = hdlsAttachFullKey();
+        if (R_FAILED(a)) {
+            sdLogRc("挂载失败", a);
+            injectUnlock();
+            return mapError(a);
+        }
+    }
+
+    if (mode == KEY_MODE_DOWN) {
+        g_heldMask |= keys;
+        arc = applyHdlsState(g_heldMask | g_pulseMask, "按下保持");
+    } else if (mode == KEY_MODE_UP) {
+        g_heldMask &= ~keys;
+        arc = applyHdlsState(g_heldMask | g_pulseMask, "抬起释放");
+    } else {
+        /* 脉冲:OR 进待释放集合,而非覆盖 —— 组合键(l+r)与快速连按
+           需要同时保持多个键,清位线程统一释放 */
+        g_pulseMask |= keys;
+        arc = applyHdlsState(g_heldMask | g_pulseMask, "注入按键");
+    }
+    /* apply 失败说明会话已失效(被系统回收,或前台应用拿走了 HID 焦点)。
+       清掉标记,下一次按键走重挂分支 —— 这就是「静默失效」的自愈路径 */
+    if (R_FAILED(arc)) g_hdlsAttached = false;
     injectUnlock();
 
-    if (R_FAILED(rc)) {
-        sdLogRc("ApplyHdlsStateList", rc);
-        return mapError(rc);
-    }
+    if (R_FAILED(arc)) return mapError(arc);
     return respond(s, resp, NULL, 0) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
 }
 
@@ -545,12 +698,17 @@ static u32 handleTouch(FileSession* s, SwlinkFtHeader* resp, s32 x, s32 y)
     injectLock();
     st.attributes = HidTouchAttribute_Start;
     Result rc = hiddbgSetTouchScreenAutoPilotState(&st, 1);
-    if (R_SUCCEEDED(rc)) {
-        svcSleepThread(250000000ULL); /* 250ms,与 handleKey 同构 */
-        st.attributes = HidTouchAttribute_End;
-        hiddbgSetTouchScreenAutoPilotState(&st, 1);
-    }
     injectUnlock();
+
+    /* 抬起交给清位线程,与 handleKey 共用同一个 250ms 等待。
+       触摸与按键不会同时注入(都是主机侧同步发一条),故复用 g_holdMask
+       不会互相干扰 —— 但抬起用的是 TouchScreen 通道,与 HDLS 的
+       buttons 是两套状态,所以这里另存一份 */
+    if (R_SUCCEEDED(rc)) {
+        g_touchPending = true;
+        g_touchX = (u32)x;
+        g_touchY = (u32)y;
+    }
 
     ftLog("注入触摸 (%d, %d)", x, y);
     if (R_FAILED(rc)) {
@@ -692,18 +850,29 @@ static bool handleOne(FileSession* s)
         if (err == SWLINK_FT_OK) err = handleStatFs(s, &resp, path);
         break;
     case SwlinkFt_Key:
-        /* 按键走 header 的 offset 字段传递,无 payload */
-        err = handleKey(s, &resp, (u64)req.offset);
+        /* 按键走 header 的 offset 字段传递,size 作模式(脉冲/按下/抬起),无 payload */
+        err = handleKey(s, &resp, (u64)req.offset, (u32)req.size);
         break;
+    case SwlinkFt_Touch:
+        /* x/y 走 header 的 offset/size,无 payload */
+        err = handleTouch(s, &resp, (s32)req.offset, (s32)req.size);
+        break;
+    case SwlinkFt_Stick: {
+        /* size 作模式(与 Key 同一套语义),payload 是四个 s32 */
+        s32 v[4] = { 0, 0, 0, 0 };
+        if (req.payload_len < sizeof(v)) {
+            err = SWLINK_FT_ERR_BAD_REQUEST;
+            break;
+        }
+        memcpy(v, payload, sizeof(v));
+        err = handleStick(s, &resp, (u32)req.size, v[0], v[1], v[2], v[3]);
+        break;
+    }
     case SwlinkFt_Exit:
         err = handleExit(s, &resp, (u32)req.offset);
         break;
     case SwlinkFt_Launch:
         err = handleLaunch(s, &resp, payload, req.payload_len);
-        break;
-    case SwlinkFt_Touch:
-        /* x/y 走 header 的 offset/size,无 payload */
-        err = handleTouch(s, &resp, (s32)req.offset, (s32)req.size);
         break;
     default:
         err = SWLINK_FT_ERR_BAD_REQUEST;
@@ -717,6 +886,25 @@ static bool handleOne(FileSession* s)
     }
     mutexUnlock(&g_ioMutex);
     return true;
+}
+
+void fileServerClearThreadStart(void)
+{
+    if (g_clearRunning) return;
+    g_clearRunning = true;
+    Result rc = threadCreate(&g_clearThread, clearHoldThread, NULL,
+                             clearStack, sizeof(clearStack), 0x2C, 3);
+    if (R_SUCCEEDED(rc)) rc = threadStart(&g_clearThread);
+    sdLogRc("清位线程", rc);
+    if (R_FAILED(rc)) g_clearRunning = false;
+}
+
+void fileServerClearThreadStop(void)
+{
+    if (!g_clearRunning) return;
+    g_clearRunning = false;
+    threadWaitForExit(&g_clearThread);
+    threadClose(&g_clearThread);
 }
 
 void fileServerThread(void* arg)

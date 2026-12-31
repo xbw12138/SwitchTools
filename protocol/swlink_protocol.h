@@ -128,6 +128,10 @@ typedef enum {
     SwlinkFt_Exit   = 10,/* 系统键:offset = SwlinkSystemKey,payload 为空 */
     SwlinkFt_Launch = 11,/* 启动 nro:请求 payload = [u16 len][路径][u16 len][args] */
     SwlinkFt_Touch  = 12,/* 坐标触摸:offset = x,size = y,payload 为空 */
+    SwlinkFt_Stick  = 13,/* 摇杆模拟量:size = 模式(0=脉冲 1=按住 2=释放),
+                            payload: [s32 lx][s32 ly][s32 rx][s32 ry]。
+                            与 Key 分开是因为 Key 的 offset 已被位掩码占满,
+                            四个 s32 塞不进去 */
 } SwlinkFtCmd;
 
 /* SwlinkFt_Key 的按键位掩码。这里是「意图位」,设备端不再原样透传给 hiddbg:

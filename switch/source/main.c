@@ -193,7 +193,8 @@ int main(void)
     static alignas(0x1000) u8 audioStack[0x2000];
     static alignas(0x1000) u8 usbStack[0x2000];
     static alignas(0x1000) u8 fileStack[0x2000];
-    Thread audioThread, usbThread, fileThread;
+    static alignas(0x1000) u8 videoStack[0x4000];
+    Thread audioThread, usbThread, fileThread, videoThread;
 
     streamServerInit();
 
@@ -212,11 +213,24 @@ int main(void)
     sdLogRc("文件线程", rc);
     if (R_FAILED(rc)) fatalThrow(rc);
 
-    /* 视频采集/发送跑在 main 线程上 */
-    streamVideoThread(NULL);
+    /* 按键的「清位」也要独立线程:留在文件线程上会让按键期间的
+       ls/put 全部排队,主机侧往返 250ms 起步 */
+    fileServerClearThreadStart();
+
+    /* 视频采集必须独立线程。grcdTransfer 在「前台应用不支持录制」时永久阻塞
+       (hbmenu / 禁录游戏都是这种),跑在 main 线程上会连带卡死无线 accept,
+       表现为文件通道一直好、串流通道却连 HELLO 都收不到 */
+    rc = threadCreate(&videoThread, streamVideoThread, NULL, videoStack, sizeof(videoStack), 0x2C, 3);
+    if (R_SUCCEEDED(rc)) rc = threadStart(&videoThread);
+    sdLogRc("视频线程", rc);
+    if (R_FAILED(rc)) fatalThrow(rc);
+
+    while (g_streamRunning)
+        svcSleepThread(1E+8L);
 
     g_streamRunning = false;
     g_fileRunning = false;
+    fileServerClearThreadStop();
 
     threadWaitForExit(&audioThread);
     threadClose(&audioThread);
@@ -224,6 +238,8 @@ int main(void)
     threadClose(&usbThread);
     threadWaitForExit(&fileThread);
     threadClose(&fileThread);
+    threadWaitForExit(&videoThread);
+    threadClose(&videoThread);
 
     netServerExit();
     swlinkUsbExit();
