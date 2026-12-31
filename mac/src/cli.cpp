@@ -43,15 +43,16 @@ static void usage()
         "        --norm                 把 x/y 当 0-1 归一化值(乘 1280x720)\n"
         "\n"
         "按键名:key  a b x y l r zl zr plus minus left up right down\n"
-        "        stickl stickr stickl-{left,up} home capture(= shot = stickl-down)\n"
-        "        stickr-{left,up,right,down}  右摇杆四位被 hiddbg 掩码挡掉,暂无效\n"
+        "        stickl stickr                   摇杆按压\n"
+        "        stickl-{left,up,right,down}     左摇杆方向(写模拟量)\n"
+        "        stickr-{left,up,right,down}     右摇杆方向(写模拟量)\n"
+        "        home capture(= shot)            系统键\n"
         "        组合示例 key down,a = 先下移再确认\n"
         "\n"
         "注意:注入对 AnyCloud 与系统主菜单均已验证生效。掌机模式下\n"
-        "        borealis 把方向键映射为 None,导航请用 stickl-left/up。\n"
-        "        hiddbg 把 bit18/19 复用成 Home/Capture(系统层编号是 20/21),\n"
-        "        故 stickl-right 触发 Home 主菜单;stickl-down 会同时截图和下推\n"
-        "        (buttons 与模拟量是两条独立通道,各自生效)。\n"
+        "        borealis 把方向键映射为 None,导航请用 stickl-*。\n"
+        "        摇杆方向只写 analog_stick_l/r,由 HID 合成 padGetButtons() 的\n"
+        "        伪方向键;buttons 里的 bit18/19 是 Home/Capture,故不再撞键。\n"
         "\n"
         "示例:\n"
         "  swlink-cli ls /switch\n"
@@ -65,7 +66,7 @@ static void usage()
         "  swlink-cli launch ./cloud.nro\n");
 }
 
-/* 按键名 -> HidNpadButton 位掩码。可逗号组合一次按多个键 */
+/* 按键名 -> SwlinkKey 意图位掩码。可逗号组合一次按多个键 */
 static bool parseKey(const std::string& spec, uint64_t& out)
 {
     static const struct { const char* name; uint64_t mask; } kMap[] = {
@@ -79,11 +80,9 @@ static bool parseKey(const std::string& spec, uint64_t& out)
         { "stickl", SWLINK_KEY_STICK_L },{ "stickr", SWLINK_KEY_STICK_R },
         { "stickl-left", SWLINK_KEY_STICK_L_LEFT },
         { "stickl-up", SWLINK_KEY_STICK_L_UP },
-        /* bit18/19 各占两个名字:hiddbg 把这两位读作 Home/Capture,
-           HidNpadButton 把它们读作左摇杆的右/下。真机确认系统按前者响应。 */
         { "stickl-right", SWLINK_KEY_STICK_L_RIGHT },
-        { "home", SWLINK_KEY_HOME },
         { "stickl-down", SWLINK_KEY_STICK_L_DOWN },
+        { "home", SWLINK_KEY_HOME },
         { "capture", SWLINK_KEY_CAPTURE },
         { "shot", SWLINK_KEY_CAPTURE },
         { "stickr-left", SWLINK_KEY_STICK_R_LEFT },

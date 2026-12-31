@@ -40,7 +40,7 @@
 | Mkdir | `SwlinkFt_Mkdir` | 路径 | 无 |
 | Delete | `SwlinkFt_Delete` | 路径（`offset` 1 = 目录递归） | 无 |
 | Rename | `SwlinkFt_Rename` | 旧路径 + 新路径 | 无 |
-| Key | `SwlinkFt_Key` | 无（`offset` = 按键位掩码） | 无 |
+| Key | `SwlinkFt_Key` | 无（`offset` = SwlinkKey 意图位：bit0-15 实体键、bit16-23 摇杆方向、bit24/25 Home/Capture） | 无 |
 | Exit | `SwlinkFt_Exit` | 无（`offset` = 系统键类型） | 无 —— **保留位，暂无客户端入口** |
 | Launch | `SwlinkFt_Launch` | `[u16 len][路径][u16 len][args]` | 无 |
 | Touch | `SwlinkFt_Touch` | 无（`offset` = x，`size` = y） | 无 |

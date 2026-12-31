@@ -7,22 +7,23 @@ description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlin
 
 `swlink-cli` 与 SwLink.app 共用同一套字节协议，默认通过 USB 读写 Switch 的 SD 卡，也可以加 `--host <IP>` 走局域网文件通道（TCP 12347），无需进入 hbmenu。
 
-除了文件传输，1.5.0 起还能**注入按键**与**启动 NRO**，这两项是 Switch 应用自动化测试的基础。
+除了文件传输，1.5.0 起还能**注入按键**与**启动 NRO**，1.6.0 起支持**坐标点击**，1.7.0 修复了**摇杆方向与 Home/截图撞位**。按键注入与坐标点击是 Switch 应用自动化测试的基础。
 
 配套资源（与本文件同目录；仓库内位于 `skills/swlink-cli/`）：
 
 - `scripts/smoke-test.sh` — 一键冒烟测试
-- `scripts/keys-test.sh` — 27 项按键注入验证（24 位 + home/capture/shot 撞位别名）
+- `scripts/keys-test.sh` — 27 项按键注入验证（24 个按键 + home/capture/shot 系统键名）
 - `references/protocol.md` — USB 文件协议与固件实现约束
 - `references/troubleshooting.md` — 完整排障手册
-- `references/automation.md` — 按键注入与系统键的能力边界
+- `references/automation.md` — 按键/触摸实现机制与能力边界
 
 ## 前置条件
 
 1. 设备端已部署 SwLink sysmodule（title id `00FF0000A53B5A57`，`/atmosphere/contents/00FF0000A53B5A57/exefs.nsp`），且主机已开机
    - 最省事：Switch 上打开 NXMiniApp 容器 → 应用商店 → **SwLink** → 安装 → 重启主机；之后可一键升级
    - 手动装：解压 `dist/swlink-sysmodule-sd.zip` 到 SD 卡根目录（含 `exefs.nsp`、`toolbox.json`、`flags/boot2.flag`）
-   - 当前版本 **1.5.0**：新增 `key` 按键注入（hiddbg 虚拟手柄挂载）与 `launch` NRO 启动；1.2.0 起支持局域网文件通道；1.1.0 修复 HOS 23.0.1 下 NPDM 被拒加载与休眠唤醒后监听线程空转
+   - 当前版本 **1.7.0**：摇杆八个方向改走模拟量通道，`stickl-down` 不再截图、`stickl-right` 不再出 Home、`stickr-*` 也可用；1.6.0 新增 `touch` 坐标点击；1.5.0 新增 `key` 按键注入与 `launch`；1.2.0 起支持局域网文件通道
+   - **1.7.0 起 CLI 与 sysmodule 必须一起升级**：协议里的 `home`/`capture` 改用独立高位（bit24/25），旧版 CLI 的 `capture` 发给新版 sysmodule 会被当成摇杆下推
 2. USB-C **数据线**直插 Mac 机身口，不经过 hub / 扩展坞 / 显示器
 3. Switch 屏幕亮着、未休眠
 4. **SwLink.app 必须已退出**——USB 接口独占，App 在运行会报 `claim_interface: Access denied`
@@ -95,75 +96,61 @@ cd switch && make                # 产物: switch/swlink.nsp
 | 面键 | `a` `b` `x` `y` |
 | 摇杆按压 | `stickl` `stickr` |
 | 肩键扳机 | `l` `r` `zl` `zr` |
-| 系统键 | `plus` `minus` |
-| **Home 主菜单** | `home`（= `stickl-right`，同一个位 bit18） |
-| **截图** | `capture` `shot`（= `stickl-down`，同一个位 bit19） |
+| 系统键 | `plus` `minus` `home` `capture`（`shot` 同义） |
 | 方向键 | `left` `up` `right` `down` |
-| 左摇杆伪键 | `stickl-left` `stickl-up` |
-| 右摇杆伪键 | `stickr-left` `stickr-up` `stickr-right` `stickr-down`（**当前无效**，见下） |
+| 左摇杆方向 | `stickl-left` `stickl-up` `stickl-right` `stickl-down` |
+| 右摇杆方向 | `stickr-left` `stickr-up` `stickr-right` `stickr-down` |
 
-### bit18/19：hiddbg 层把这两位复用成 Home / Capture
+- `home` 与 `stickl-right`、`capture` 与 `stickl-down` **不再是同一组位**：前者是系统键，
+  后者是纯摇杆方向，互不干扰。
+- 组合示例：`key stickl-down,a`、`key stickl-left,stickl-up`（斜向推动，两个模拟量分量同时写）。
 
-`hiddbg.h` 的 `HiddbgNpadButton` 只有两位，注释写着「For the remaining buttons,
-see `HidNpadButton`」—— 它是**补充**枚举，把 bit18/19 **复用**成 Home/Capture，
-而不是与 `HidNpadButton` 各说各话。系统配置层的编号更是 20/21：
+### 摇杆走模拟量，不走 buttons
 
-```c
-HidcfgDigitalButtonAssignment_HomeButton    = 20,   /* hidsys.h */
-HidcfgDigitalButtonAssignment_CaptureButton = 21,
-```
+`hiddbg` 的 `HdlsState.buttons` 用的是 HID 内部 `nn::hidtypes::DigitalButton` 布局，
+**不是**应用侧 `HidNpadButton` 布局：
 
-两组名字都能用，写哪个纯看意图：
-
-| 位 | 名字 | 真机行为 |
+| 位 | DigitalButton（HDLS 写入侧） | HidNpadButton（应用读取侧） |
 |---|---|---|
-| bit18 | `home` / `stickl-right` | **只**触发 Home 主菜单 |
-| bit19 | `capture` `shot` / `stickl-down` | **同时**触发截图**和**摇杆下推 |
+| 16 / 17 | SL / SR | StickLLeft / StickLUp |
+| 18 / 19 | **Home / Shot(Capture)** | StickLRight / StickLDown |
+| 20-27 | 摇杆 8 个伪方向键（9.0.0+ 掩码 `0xfffffffff00fffff` 清零） | StickR 四向 + SL/SR |
 
-`stickl-down` 会两件事一起做，这是补上模拟量通道之后的实测结果：`buttons`
-那一位被 `HiddbgNpadButton_Capture` 认作截图，`analog_stick_l.y` 那一路又被
-`padGetStickPos()` 认作摇杆下推，两条通道各自生效。所以：
+伪方向键不允许外部直接写，由 HID 自己从 `analog_stick_l/r` 合成。所以协议按意图分发：
 
-- 只想截图 → 用 `key capture`（语义更准，行为与 `stickl-down` 相同）
-- 只想下推 → **暂时没有干净的写法**，见下方限制 3
+- bit0-15 实体键 → 写 HDLS `buttons` 同位
+- bit16-23 摇杆八个方向 → **只写 `analog_stick_l/r`**，不写 `buttons`
+- bit24 / 25（`home` / `capture`）→ 设备端映射到 HDLS `buttons` 的 bit18 / 19
 
-### 三个已知限制
+效果：
 
-1. **掌机模式下方向键无效。** borealis 在掌机模式把 `HidNpadButton_Up/Down/
-   Left/Right` 映射为 `None`，只认 `Any*` 系列（含摇杆伪键）。导航要用
-   `stickl-left` / `stickl-up`。见
-   `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp`
-   的 `SWITCH_BUTTONS_HALF_MAPPING`。
-2. **`stickr-*` 四位当前无效。** hiddbg 对 `buttons` 做掩码
-   `0xfffffffff00fffff`（9.0.0+），bit20-31 被清零，右摇杆伪键的 **button 侧**
-   落在洞里。但 `analog_stick_r` 不经该掩码，所以模拟量照常写入 ——
-   依赖 axes 的应用可能反而能用。
-3. **`stickl-down` 无法只下推不截图。** bit19 一位两义，注入时两条通道都写。
-   要分开得靠应用侧区分，CLI 层无解。
+- `key stickl-down` **只下推，不截图**；`key stickl-right` **只右移，不出 Home**
+- `key capture` 只截图，`key home` 只出主菜单
+- `stickr-*` 四个方向同样可用（不再受 buttons 掩码影响）
+- 应用侧 `padGetButtons()` 里的 `StickL*` / `StickR*` 伪方向键由 HID 从模拟量合成，
+  borealis 的 `Any*` 导航照常生效
 
-### 摇杆为什么要同时写模拟量
+### 摇杆量程与 y 轴符号
 
-应用侧读摇杆走 `padGetStickPos()`（取 `state.analog_stick_l/r`），读按键走
-`padGetButtons()`（取 `state.buttons`）—— **两条独立通道**。只写 `buttons` 时
-依赖模拟量的应用（列表滚动、摇杆视角）扫不到输入。所以 `stick*` 八位会连带
-写满偏模拟量（`0x7FFF`，borealis 用它做归一化分母），清位时四个轴分量一并归零。
-详见 `references/automation.md`。
+模拟量满偏写 `0x7FFF`（borealis 用它做归一化分母），清位时四个轴分量一并归零。
 
-### 两个已知限制
+y 轴符号取自 Switch 原始约定：**向下为正**。borealis 自己会取负
+（`analog_stick_l.y / 0x7FFF * -1.0f`），所以注入时 `up` 写 `+0x7FFF`、`down` 写
+`-0x7FFF`。写成相反的话整体上推摇杆会往下走（1.6.0 曾踩过这个坑）。
+
+### 已知限制
 
 1. **掌机模式下方向键无效。** borealis 在掌机模式把 `HidNpadButton_Up/Down/
    Left/Right` 映射为 `None`，只认 `Any*` 系列（含摇杆伪键）。导航要用
-   `stickl-left` / `stickl-up`。见
-   `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp`
+   `stickl-*`。见 `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp`
    的 `SWITCH_BUTTONS_HALF_MAPPING`。
-2. **`stickr-*` 四位当前无效。** hiddbg 对 `buttons` 做掩码
-   `0xfffffffff00fffff`（9.0.0+），bit20-31 被清零，右摇杆伪键整段落在洞里。
-   注入返回 OK 但界面无反应。
+2. **摇杆是最满偏的一拍。** `key` 是「置位 → 250ms → 清位」的脉冲，不提供中间量
+   （如半推）或持续推住的接口。
 
 ### 截图
 
 ```sh
-$CLI key capture                      # 或 key shot / key stickl-down
+$CLI key capture                      # 或 key shot
 $CLI ls /emuMMC/SD00/Nintendo/Album/2026/12/31
 $CLI get /emuMMC/SD00/Nintendo/Album/2026/12/31/<文件名>.jpg ./shot.jpg
 ```
@@ -232,9 +219,11 @@ CLI="./mac/build/swlink-cli --host 192.168.31.164"
 # 构建 → 推送(envSetNextLoad 当前返回 0x1159,启动仍需进 hbmenu)
 $CLI launch ./cloud.nro
 
-# 界面导航:下移两项后确认(注意 stickl-down 是截图,导航别用它)
+# 界面导航:摇杆方向直接可用(掌机模式下也有效)
+$CLI key stickl-down
 $CLI key stickl-up
 $CLI key stickl-left
+$CLI key stickl-right
 $CLI key a
 
 # 截图并拉回比对
@@ -288,6 +277,8 @@ md5 -q /tmp/t.bin /tmp/t2.bin                              # 两行必须相同
 | `设备错误 2` | 路径不存在 |
 | `注入失败: 接收响应时连接断开` | 文件线程被卡死（见 automation.md 的 pmshell 案例）；重启主机恢复 |
 | `key` 成功但界面无反应 | 掌机模式方向键被映射为 None，改用 `stickl-*`；或前台应用不是 borealis 系 |
+| `key stickl-right` 出 Home / `key stickl-down` 同时截图 | CLI 与 sysmodule 没同步升级到 1.7.0+（旧版把摇杆右/下和 Home/Capture 共用 18/19 位） |
+| `key capture` 变成摇杆下推、没截图 | 旧版 CLI 配新版 sysmodule：协议位已改，需把 CLI 升级到 1.7.0+ |
 | 下载得到 0 字节 | 旧固件 `Stat` 对齐填充导致解析错位，升级设备端 nsp |
 | 传输后所有命令都不通 | 端点被打废，拔插 USB 线或重启主机 |
 | 锁屏唤醒后设备消失/连不上 | 唤醒后监听 socket 会失效，设备端 200ms 后自动重建；等 1~2 秒重试，日志出现 `TCP accept 异常 errno` 后跟 `TCP 监听` 即正常 |

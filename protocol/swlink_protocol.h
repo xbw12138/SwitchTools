@@ -130,22 +130,29 @@ typedef enum {
     SwlinkFt_Touch  = 12,/* 坐标触摸:offset = x,size = y,payload 为空 */
 } SwlinkFtCmd;
 
-/* SwlinkFt_Key 的按键位掩码,设备端原样透传给 hiddbg,不做位映射,故顺序不可改动。
+/* SwlinkFt_Key 的按键位掩码。这里是「意图位」,设备端不再原样透传给 hiddbg:
+     · bit0-15  -> HDLS buttons 的同位(两种布局一致)
+     · bit16-23 -> 只写 analog_stick_l/r,不写 buttons
+     · bit24-25 -> 映射到 HDLS buttons 的 bit18/19(Home / Capture)
 
-   位定义有两套,这是真机踩出来的:
-   · HidNpadButton(hid.h) 把 bit16-23 当作四个摇杆的左/上/右/下伪键;
-   · HiddbgNpadButton(hiddbg.h) 才是 hiddbgApplyHdlsStateList 真正读的位。
-     它只有两位(bit18=Home、bit19=Capture),注释写明"For the remaining
-     buttons, see HidNpadButton" —— 是补充枚举,把这两位复用成系统键,
-     其余位沿用 HidNpadButton。系统配置层(hidsys.h 的
-     HidcfgDigitalButtonAssignment)编号更是 20/21。
-   所以注入 0x40000 得到 Home 而非"左摇杆右"、0x80000 得到截图而非
-   "左摇杆下" —— 不是两套语义打架,是同一层里的位复用。
+   为什么摇杆方向不能写 buttons:hiddbg 的 HdlsState.buttons 用的是 HID 内部
+   nn::hidtypes::DigitalButton 布局,不是应用侧看到的 hid.h HidNpadButton 布局。
+   两者 bit16 起就分叉了:
 
-   另外 hiddbg 对 buttons 做 0xfffffffff00fffff 掩码(9.0.0+),bit20-31 被清零,
-   故 stickr-* 四个伪键目前送不进去;方向键 left/up/right/down 则被掌机模式的
-   borealis 映射为 None(见 switch_input.cpp 的 SWITCH_BUTTONS_HALF_MAPPING),
-   导航要靠 stickl-*。 */
+     DigitalButton: 16=SL 17=SR 18=Home 19=Shot 20-27=摇杆八个伪方向键
+     HidNpadButton: 16=StickLLeft 17=StickLUp 18=StickLRight 19=StickLDown ...
+
+   switchbrew 的 HdlsState 表也写明「Bit18 = HOME and bit19 = Capture」,
+   且 [9.0.0+] 起 buttons 被 0xfffffffff00fffff 掩码 —— 清掉的恰好是
+   DigitalButton 的 bit20-27(八个摇杆伪方向键)。也就是说伪方向键根本不让
+   外部写,由 HID 自己从 analog_stick 模拟量合成。所以:
+     · 以前把 bit16-19 当摇杆伪键写 buttons,实际 16/17 是 SL/SR(无效),
+       18/19 是 Home/Capture —— 这就是「左摇杆下撞截图」的根因,是协议位域
+       用错了,不是系统无解;
+     · 现在摇杆只走模拟量通道,HID 会自动合成应用侧 padGetButtons() 里的
+       StickL / StickR 伪键,不会再碰 Home/Capture;
+     · Home/Capture 是真实系统键,单独用高位 bit24/25 表示,设备端再映射到
+       HDLS buttons 的 bit18/19(即 HiddbgNpadButton_Home / Capture)。 */
 enum {
     SWLINK_KEY_A            = 1ULL << 0,
     SWLINK_KEY_B            = 1ULL << 1,
@@ -163,20 +170,18 @@ enum {
     SWLINK_KEY_DPAD_UP      = 1ULL << 13,
     SWLINK_KEY_DPAD_RIGHT   = 1ULL << 14,
     SWLINK_KEY_DPAD_DOWN    = 1ULL << 15,
+    /* 以下八位只驱动模拟量,不进 buttons */
     SWLINK_KEY_STICK_L_LEFT = 1ULL << 16,
     SWLINK_KEY_STICK_L_UP   = 1ULL << 17,
-    /* 与 HiddbgNpadButton_Home 同位:注入这一位系统按 Home 处理 */
     SWLINK_KEY_STICK_L_RIGHT= 1ULL << 18,
-    SWLINK_KEY_HOME         = 1ULL << 18,
-    /* 与 HiddbgNpadButton_Capture 同位:注入这一位系统按截图处理 */
     SWLINK_KEY_STICK_L_DOWN = 1ULL << 19,
-    SWLINK_KEY_CAPTURE      = 1ULL << 19,
-    /* 以下四位的 buttons 落在 0xfffffffff00fffff 掩码的空洞里,button 侧无效;
-       但 analog_stick_r 模拟量不经该掩码,故 stickForButtons 仍会写 */
     SWLINK_KEY_STICK_R_LEFT = 1ULL << 20,
     SWLINK_KEY_STICK_R_UP   = 1ULL << 21,
     SWLINK_KEY_STICK_R_RIGHT= 1ULL << 22,
     SWLINK_KEY_STICK_R_DOWN = 1ULL << 23,
+    /* 系统键:设备端映射到 HDLS buttons bit18/19 */
+    SWLINK_KEY_HOME         = 1ULL << 24,
+    SWLINK_KEY_CAPTURE      = 1ULL << 25,
 };
 
 /* SwlinkFt_Exit 系统键:五种 sysmodule 实现全部无效(applet 会话缺失、

@@ -1,6 +1,7 @@
 # 自动化能力与边界
 
-SwLink 1.5.0 引入两项自动化能力：按键注入（`key`）与 NRO 启动（`launch`）。
+SwLink 1.5.0 引入两项自动化能力：按键注入（`key`）与 NRO 启动（`launch`）；
+1.6.0 新增坐标触摸（`touch`）；1.7.0 修正摇杆注入的位域错误（改走模拟量通道）。
 本文记录它们的实现机制、真机验证结论，以及**为什么某些系统键做不到** —— 后面
 的失败案例值得先看，能省掉重走一遍的时间。
 
@@ -21,11 +22,16 @@ info.deviceType = HidDeviceType_FullKey3;
 info.npadInterfaceType = HidNpadInterfaceType_Bluetooth;
 hiddbgAttachHdlsVirtualDevice(&g_hdlsHandle, &info);
 
-/* 3. 写按键 -> 睡一拍 -> 清位 */
-list.entries[0].state.buttons = buttons;
+/* 3. 写按键 -> 睡一拍 -> 清位
+      buttons 是 DigitalButton 布局(见后文);摇杆方向只写 analog_stick_*,
+      不进 buttons */
+list.entries[0].state.buttons = hdlsButtonsFor(keys);   /* bit0-15 + Home/Capture */
+stickForButtons(keys, &list.entries[0].state.analog_stick_l,
+                      &list.entries[0].state.analog_stick_r);
 hiddbgApplyHdlsStateList(g_hdlsSession, &list);
 svcSleepThread(250000000ULL);            /* 250ms */
 list.entries[0].state.buttons = 0;
+/* analog_stick_l/r 四个分量同步归零后二次下发 */
 hiddbgApplyHdlsStateList(g_hdlsSession, &list);
 ```
 
@@ -39,29 +45,34 @@ hiddbgApplyHdlsStateList(g_hdlsSession, &list);
 
 ### 覆盖的按键
 
-24 个位，设备端原样透传、不做位映射，所以 `swlink_protocol.h` 里的枚举顺序
-不可改动：
+24 个按键位 + 2 个系统键位（`home` / `capture`，`shot` 是 `capture` 的别名）。
+**1.7.0 起这些是「意图位」**，设备端不再原样透传：实体键写 `buttons` 同位，
+摇杆方向只写模拟量，Home/Capture 由设备端映射到 HDLS `buttons` 的 bit18/19。
+因此 `swlink_protocol.h` 里 0-23 的顺序仍不可改动，但 24/25 是 1.7.0 新加的
+系统键位（旧协议里它们和 18/19 共用）：
 
-| 类别 | 按键 | 掩码 | 真机行为 |
+| 类别 | 按键 | 意图位 | 真机行为 |
 |---|---|---|---|
 | 面键 | a b x y | bit0-3 | 正常 |
 | 摇杆按压 | stickl stickr | bit4-5 | 正常 |
 | 肩键扳机 | l r zl zr | bit6-9 | 正常 |
 | 系统键 | plus minus | bit10-11 | 正常 |
 | 方向键 | left up right down | bit12-15 | 掌机模式无效，见下 |
-| 左摇杆伪键 | stickl-left / stickl-up | bit16-17 | 正常 |
-| **bit18** | `home` = `stickl-right` | 0x40000 | 触发 **Home 主菜单** |
-| **bit19** | `capture`/`shot` = `stickl-down` | 0x80000 | **截图 + 摇杆下推**（两条通道都生效） |
-| 右摇杆伪键 | stickr-{left,up,right,down} | bit20-23 | button 侧被掩码挡掉；**模拟量照常写入** |
+| 左摇杆方向 | stickl-{left,up,right,down} | bit16-19 | 写 `analog_stick_l`，正常 |
+| 右摇杆方向 | stickr-{left,up,right,down} | bit20-23 | 写 `analog_stick_r`，正常 |
+| **Home 主菜单** | `home` | bit24（0x1000000） | 映射到 HDLS buttons bit18 |
+| **截图** | `capture` / `shot` | bit25（0x2000000） | 映射到 HDLS buttons bit19 |
 
-真机验证：27 项注入全通过，且在 **AnyCloud 内部与系统主菜单均生效** —— 注入是
-全局系统级的，不局限于某个应用。
+真机验证：27 项注入全通过；八个摇杆方向（含右摇杆）在 AnyCloud / 系统主菜单
+均可推动且**不再触发 Home / 截图**。
 
-### 摇杆是两条通道：buttons 与 analog_stick
+> **升级注意**：1.7.0 改了 `home` / `capture` 的协议位。CLI 与 sysmodule 必须
+> 一起升级，否则 `capture` 会失效或 `stickl-right/down` 重新触发 Home/截图。
 
-**「摇杆不好使」的根因不是映射错，是漏写了一个字段。** 应用侧读摇杆走的是
-`padGetStickPos()`，它取 `state.analog_stick_l/r`；而读按键走 `padGetButtons()`，
-取 `state.buttons`。**两条独立通道**：
+### 摇杆是两条通道：analog_stick 与 buttons
+
+应用侧读摇杆走 `padGetStickPos()`（取 `state.analog_stick_l/r`），读按键走
+`padGetButtons()`（取 `state.buttons`）—— **两条独立通道**：
 
 ```cpp
 /* borealis switch_input.cpp: updateControllerStateInner() */
@@ -71,29 +82,25 @@ HidAnalogStickState analog_stick_r = padGetStickPos(pad, 1);  /* <- analog_stick
 ```
 
 第一版只写 `state.buttons`，`analog_stick_l/r` 全留 0，所以依赖**模拟量**的应用
-（列表滚动、摇杆视角）扫不到输入。修法是在 `handleKey` 里按位连带写满偏模拟量：
+（列表滚动、摇杆视角）扫不到输入。1.7.0 起把八个摇杆方向**只写模拟量**：
 
 ```c
 #define SWLINK_STICK_FULL 0x7FFF
 
-static void stickForButtons(u64 buttons, HidAnalogStickState* l, HidAnalogStickState* r)
+static void stickForButtons(u64 keys, HidAnalogStickState* l, HidAnalogStickState* r)
 {
     l->x = l->y = r->x = r->y = 0;
-    if (buttons & SWLINK_KEY_STICK_L_LEFT)  l->x = -SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_L_RIGHT) l->x =  SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_L_UP)    l->y =  SWLINK_STICK_FULL;   /* 注意是正 */
-    if (buttons & SWLINK_KEY_STICK_L_DOWN)  l->y = -SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_L_LEFT)  l->x = -SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_L_RIGHT) l->x =  SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_L_UP)    l->y =  SWLINK_STICK_FULL;   /* 注意是正 */
+    if (keys & SWLINK_KEY_STICK_L_DOWN)  l->y = -SWLINK_STICK_FULL;
     /* R 侧同理 */
 }
 ```
 
-**副作用：`stickl-down` 会同时截图和下推。** 补上模拟量后实测，同一个位
-触发两件事 —— `buttons` 那一位被 `HiddbgNpadButton_Capture` 认作截图，
-`analog_stick_l.y` 又被 `padGetStickPos()` 认作摇杆下推，两条通道各自生效。
-`stickl-right`（bit18）没有这个现象，因为 `HiddbgNpadButton_Home` 只有
-button 语义，没有对应的摇杆消费方。
-
-要分开只能靠应用侧区分，CLI 层无解。
+**应用侧 `padGetButtons()` 里的 `StickL*` / `StickR*` 伪方向键从哪来？**
+由 HID 自己从模拟量合成，不需要（也不能）由我们写入 `buttons`。这正是
+borealis `Any*` 导航与 `padGetStickPos()` 同时生效的原因。
 
 **y 轴符号是正的还是负的，第一版写反了。** 依据在 borealis 自己：
 
@@ -113,66 +120,51 @@ state->axes[LEFT_Y] = (float)analog_stick_l.y / (float)0x7FFF * -1.0f;
 注意 `0x7FFF` 这个量程：borealis 用 `analog_stick_l.x / 0x7FFF` 归一化，
 `HidNpadGcState` 的注释也写明触发器有效范围是 `0x0-0x7FFF`。
 
-### bit18/19：hiddbg 层把这两位复用成 Home / Capture
+### 为什么摇杆不能写 buttons：DigitalButton 与 HidNpadButton 的布局差异
 
-`stickl-right` 触发 Home、`stickl-down` 触发截图，都不是 bug，根因在头文件里：
+之前「`stickl-down` 同时截图 + 下推、`stickl-right` 出 Home」的根因，是**协议位域
+用错了**：`hiddbg` 的 `HdlsState.buttons` 用的是 HID 内部
+`nn::hidtypes::DigitalButton` 布局，不是应用侧的 `HidNpadButton` 布局。两者
+从 bit16 起就分叉：
 
-```c
-/* hiddbg.h —— hiddbgApplyHdlsStateList 真正读的这一套 */
-typedef enum {
-    HiddbgNpadButton_Home    = BIT(18),   ///< HOME button
-    HiddbgNpadButton_Capture = BIT(19),   ///< Capture button
-} HiddbgNpadButton;
-```
-
-而 `hid.h` 的 `HidNpadButton` 把同两位读作左摇杆伪键：
-
-```c
-HidNpadButton_StickLRight = BITL(18),     ///< Left Stick ... moved Right
-HidNpadButton_StickLDown  = BITL(19),     ///< Left Stick ... moved Down
-```
-
-我们注入的是 `hiddbgApplyHdlsStateList`，走的是 `HiddbgNpadButton` 语义，所以
-系统按 Home / Capture 响应。CLI 因此给每位留两个名字，写哪个纯看意图：
-`home`|`stickl-right`、`capture`|`shot`|`stickl-down`。
-
-**不是「两套语义打架」，而是同一套位的复用。** 系统内部还有第三套编号：
-
-```c
-/* hidsys.h: HidcfgDigitalButtonAssignment —— 系统配置层的按键编号 */
-HidcfgDigitalButtonAssignment_HomeButton    = 20,   ///< HomeButton
-HidcfgDigitalButtonAssignment_CaptureButton = 21,   ///< CaptureButton
-```
-
-Home/Capture 在系统层编号是 **20/21**，不是 18/19。而 `HiddbgNpadButton` 只有
-两位，注释写着「**For the remaining buttons, see HidNpadButton**」—— 它是
-**补充**枚举，不是平行枚举。所以 bit18/19 在 hiddbg 这一层被**复用**成
-Home/Capture，而非与 `HidNpadButton` 各说各话。
-
-这解释了一个此前没想通的现象：**`stickl-down` 会同时截图和下推，
-`stickl-right` 却只出主菜单**。因为 `HiddbgNpadButton` 只影响 `buttons`
-这一个字段的解释，而摇杆推动走的是 `analog_stick_l.y`（另一条通道）：
-
-| 注入 | `buttons` 的解释 | 结果 |
+| 位 | DigitalButton（HDLS 写入侧） | HidNpadButton（应用读取侧） |
 |---|---|---|
-| bit19 | Capture | 截图 **+** 摇杆下推（两条通道都写） |
-| bit18 | Home | 只出主菜单 —— Home 没有对应的摇杆消费方 |
+| 16 / 17 | SL / SR | StickLLeft / StickLUp |
+| 18 / 19 | **Home / Shot(Capture)** | StickLRight / StickLDown |
+| 20-27 | 摇杆 8 个伪方向键 | StickR 四向 + SL/SR |
+| 28-31 | Palma / HandheldLeftB / Plus / Minus | Palma / Verification / HandheldLeftB / LeftC |
 
-> 第一版文档把截图归因于 `AnyDown` 组合掩码的位运算（`0x80000 & AnyDown != 0`），
-> 是错的 —— 那是巧合式的解释。真正原因是 `HiddbgNpadButton_Capture` 占的就是
-> bit19。逐个单测排除其他 23 个键的过程仍然有效。
+官方文档（switchbrew HID_services）的 `HdlsState` 表写得很明确：
 
-### stickr-* 为什么无效
+- `Buttons. Bit18 = HOME and bit19 = Capture.`
+- `[9.0.0+] Buttons, masked with 0xfffffffff00fffff.` —— 清掉的正是
+  DigitalButton 的 bit20-27（八个摇杆伪方向键）。
 
-hiddbg 对 `buttons` 字段做掩码（9.0.0+）：
+也就是说**摇杆伪方向键根本不让外部直接写**，由 HID 从 `analog_stick_l/r`
+合成。把摇杆方向写进 `buttons` 只会撞上 18/19 的 Home/Capture，而 bit20-27
+会被掩码清零。1.6.0 及以前踩的坑正是：
 
-```c
-u64 buttons;   ///< See HiddbgNpadButton. [9.0.0+] Masked with 0xfffffffff00fffff.
-```
+- bit16/17 当 StickLLeft/Up 写 → 实际是 SL/SR，所以「左/上不好使」
+- bit18/19 当 StickLRight/Down 写 → 实际是 Home/Capture，所以「右出 Home、下截图」
+- bit20-23 当 StickR* 写 → 在掩码洞里，button 侧无反应（只靠模拟量才动）
 
-`0xfffffffff00fffff` 放行的正是 bit0-19 与 bit32-63，**bit20-31 被清零**。
-右摇杆伪键整段落在 bit20-23，全在洞里 —— 注入返回 OK 但界面无反应。要救它得
-换 `HidDebugPadState`（`HidDeviceType_DebugPad`）那条通道，目前没做。
+**修法**：协议改成意图位，摇杆 8 方向只写模拟量，Home/Capture 用独立的
+bit24/25 表达、设备端再映射到 HDLS `buttons` 的 bit18/19。这样：
+
+- `stickl-down` 只下推、不截图；`stickl-right` 只右移、不出 Home
+- `stickr-*` 四个方向同样可用（走模拟量，不经 buttons 掩码）
+- `key home` / `key capture` 仍然分别触发主菜单 / 截图
+
+顺带记录两条走过但无效的路，免得重试：
+
+- `hidSetNpadCaptureButtonAssignment(NpadFullKey, 0)`：rc=0，但管的是 npad
+  风格下「哪些键触发 Capture」的赋值表，改不了 HDLS 注入路径里
+  DigitalButton bit19=Shot 直通系统 Capture 的事实（换 `System19` 设备类型同理）
+- `HidDeviceType_System19` 与 `FullKey3` 走同一段 buttons 解析，表现一致
+
+> 更早的文档曾把截图归因于 `AnyDown` 组合掩码巧合，又把撞位解释为「同一层位
+> 复用」；两者都没看到 DigitalButton 布局差异这一层。逐个单测排除其他 23 个键
+> 的过程仍然有效。
 
 ### 截图存放位置
 
@@ -209,12 +201,12 @@ HidNpadButton_None, // BUTTON_LEFT
 
 | 场景 | 该用哪个 |
 |---|---|
-| AnyCloud（borealis）掌机模式 | `stickl-left` / `stickl-up`（bit18/19 被 Home/Capture 占走，别用） |
+| AnyCloud（borealis）掌机模式 | `stickl-*`（四个方向都可；右摇杆 `stickr-*` 同样走模拟量） |
 | AnyCloud 主机模式 | `down` 等方向键也可 |
 | 系统主菜单 / hbmenu | 两者都行 |
 
-注意这条与上面的撞位叠加后的实际后果：掌机模式导航**只剩 bit16/17 两个方向**
-可用，右摇杆又全被掩码挡掉，所以下移目前无键可用。这是已知缺口，不是用法错误。
+1.7.0 起摇杆走模拟量，HID 会自动合成 `Any*` 里的摇杆伪键，所以掌机模式四个
+方向都有键可用，不再有「下移无键可用」的缺口。
 
 ## NRO 启动（launch）
 
@@ -229,13 +221,14 @@ loader 的 next-load 流程，环境块里没有这个条目。
 
 ## 系统键：Home 通了，锁屏没通
 
-Home / Capture 最终靠 `key` 这条路做成了（bit18 / bit19，见上文撞位一节）。
+Home / Capture 最终靠 `key` 这条路做成了：协议意图位 bit24/25 由设备端映射到
+HDLS `buttons` 的 bit18/19（`HiddbgNpadButton`，见上文 DigitalButton 一节）。
 锁屏仍然不通，试过的写法：
 
 | # | 做法 | 结果 | 原因 |
 |---|---|---|---|
 | 1 | `appletPerformSystemButtonPressingIfInFocus` | `0x1159` NotFound | sysmodule 是 `AppletType_None`，无 applet 焦点会话 |
-| 2 | FullKey 手柄 `buttons` 写 **bit24/25** | `rc=0` 但无反应 | 位置选错了 —— 该写的是 bit18/19（`HiddbgNpadButton`），bit24/25 是 SL/SR |
+| 2 | HDLS `buttons` 直接写 **bit24/25** | `rc=0` 但无反应 | 在 DigitalButton 布局里这两位是 SL/SR；真正生效的是 bit18/19（`HiddbgNpadButton`） |
 | 3 | `hidsysActivateHome/Sleep/CaptureButton` | `rc=0` 但无反应 | 激活了共享内存，消费者是 AM-sysmodule，它不看 sysmodule 的激活 |
 | 4 | `hiddbgSetSleepButtonAutoPilotState` | `0xe401` InvalidHandle | SleepButton 会话句柄无效 |
 | 5 | `pmshellTerminateProcess` | **卡死文件线程** | 连后续 `ls` 都无响应；去掉 `serviceClose` 仍卡，卡点在 IPC 调用本身 |

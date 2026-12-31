@@ -387,6 +387,7 @@ static void injectUnlock(void) { mutexUnlock(&g_injectMutex); }
 static bool injectHiddbg(void)
 {
     if (g_hidReady) return true;
+
     Result rc = hiddbgInitialize();
     g_hidReady = R_SUCCEEDED(rc);
     sdLogRc("hiddbgInitialize", rc);
@@ -409,7 +410,8 @@ static Result hdlsAttachFullKey(void)
     info.npadInterfaceType = HidNpadInterfaceType_Bluetooth;
 
     rc = hiddbgAttachHdlsVirtualDevice(&g_hdlsHandle, &info);
-    sdLogRc("AttachHdlsVirtualDevice(FullKey)", rc);
+    ftLog("AttachHdlsVirtualDevice(FullKey3)");
+    sdLogRc("AttachHdlsVirtualDevice", rc);
     if (R_FAILED(rc)) {
         hiddbgReleaseHdlsWorkBuffer(g_hdlsSession);
         return rc;
@@ -422,32 +424,43 @@ static Result hdlsAttachFullKey(void)
 /* 注入一次按键:置位 -> 睡一拍让应用 padUpdate 扫到 -> 清位。
    不清位的话应用只会看到「一直按着」,拿不到 keysDown 的边沿。
 
-   stick* 四个伪键(bit16-19/20-23)会连带写对应的模拟量:应用侧
-   padGetButtons() 读 buttons、padGetStickPos() 读 analog_stick_*,
-   这是两条独立通道。只写 buttons 时摇杆推动类的应用(如依赖 axes 的
-   列表滚动)扫不到输入 —— 故 StickLLeft/Up/Right/Down 与
-   StickRLeft/Up/Right/Down 八位同时置满偏模拟量。 */
+   HDLS 的 buttons 是 nn::hidtypes::DigitalButton 布局,不是应用侧的
+   HidNpadButton 布局(详见 swlink_protocol.h 的说明):
+     · 只把实体键 bit0-15 原样写入;
+     · Home/Capture 映射到 DigitalButton 的 bit18/19(HiddbgNpadButton);
+     · 摇杆八个方向只写 analog_stick_l/r,绝不进 buttons —— DigitalButton
+       的 bit18/19 是 Home/Capture,写进去就会触发主菜单/截图;摇杆伪方向键
+       (bit20-27)则被固件掩码清掉,由 HID 自己从模拟量合成,应用侧
+       padGetButtons() 的 StickL / StickR 伪方向键位会照常出现。 */
 #define SWLINK_STICK_FULL 0x7FFF
+
+static u64 hdlsButtonsFor(u64 keys)
+{
+    u64 b = keys & 0xFFFFULL;                 /* bit0-15 实体键,两种布局一致 */
+    if (keys & SWLINK_KEY_HOME)    b |= HiddbgNpadButton_Home;
+    if (keys & SWLINK_KEY_CAPTURE) b |= HiddbgNpadButton_Capture;
+    return b;
+}
 
 /* y 轴符号取自 Switch 原始约定:向下为正。borealis 读的时候会自己取负
    (switch_input.cpp 的 `analog_stick_l.y / 0x7FFF * -1.0f`),所以这里
    up 必须写正、down 写负,否则界面上推摇杆反而往下走 —— 真机实测过。 */
-static void stickForButtons(u64 buttons, HidAnalogStickState* l, HidAnalogStickState* r)
+static void stickForButtons(u64 keys, HidAnalogStickState* l, HidAnalogStickState* r)
 {
     l->x = l->y = r->x = r->y = 0;
-    if (buttons & SWLINK_KEY_STICK_L_LEFT)  l->x = -SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_L_RIGHT) l->x =  SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_L_UP)    l->y =  SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_L_DOWN)  l->y = -SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_R_LEFT)  r->x = -SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_R_RIGHT) r->x =  SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_R_UP)    r->y =  SWLINK_STICK_FULL;
-    if (buttons & SWLINK_KEY_STICK_R_DOWN)  r->y = -SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_L_LEFT)  l->x = -SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_L_RIGHT) l->x =  SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_L_UP)    l->y =  SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_L_DOWN)  l->y = -SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_R_LEFT)  r->x = -SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_R_RIGHT) r->x =  SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_R_UP)    r->y =  SWLINK_STICK_FULL;
+    if (keys & SWLINK_KEY_STICK_R_DOWN)  r->y = -SWLINK_STICK_FULL;
 }
 
-static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 buttons)
+static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 keys)
 {
-    if (!buttons) return SWLINK_FT_ERR_BAD_REQUEST;
+    if (!keys) return SWLINK_FT_ERR_BAD_REQUEST;
     if (!injectHiddbg()) return SWLINK_FT_ERR_UNSUPPORTED;
     if (!g_hdlsAttached) {
         Result arc = hdlsAttachFullKey();
@@ -457,11 +470,18 @@ static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 buttons)
     HiddbgHdlsStateList list = { 0 };
     list.total_entries = 1;
     list.entries[0].handle = g_hdlsHandle;
-    list.entries[0].state.buttons = buttons;
-    stickForButtons(buttons, &list.entries[0].state.analog_stick_l,
+    list.entries[0].state.buttons = hdlsButtonsFor(keys);
+    stickForButtons(keys, &list.entries[0].state.analog_stick_l,
                           &list.entries[0].state.analog_stick_r);
     list.entries[0].state.flags = 1u;              /* IsPowered */
     list.entries[0].state.battery_level = 0x7FFFu;
+
+    /* 连模拟量一起记,且必须在清位之前 —— 记在之后的话四个轴分量已被
+       归零,日志全是 L(0,0),看不出到底写了什么 */
+    ftLog("注入按键 0x%llx 按钮 0x%llx L(%d,%d) R(%d,%d)", (unsigned long long)keys,
+          (unsigned long long)list.entries[0].state.buttons,
+          list.entries[0].state.analog_stick_l.x, list.entries[0].state.analog_stick_l.y,
+          list.entries[0].state.analog_stick_r.x, list.entries[0].state.analog_stick_r.y);
 
     injectLock();
     Result rc = hiddbgApplyHdlsStateList(g_hdlsSession, &list);
@@ -476,10 +496,6 @@ static u32 handleKey(FileSession* s, SwlinkFtHeader* resp, u64 buttons)
     }
     injectUnlock();
 
-    /* 连模拟量一起记:buttons 对了不代表摇杆通道通,排查时要能区分 */
-    ftLog("注入按键 0x%llx L(%d,%d) R(%d,%d)", (unsigned long long)buttons,
-          list.entries[0].state.analog_stick_l.x, list.entries[0].state.analog_stick_l.y,
-          list.entries[0].state.analog_stick_r.x, list.entries[0].state.analog_stick_r.y);
     if (R_FAILED(rc)) {
         sdLogRc("ApplyHdlsStateList", rc);
         return mapError(rc);

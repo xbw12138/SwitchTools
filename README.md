@@ -69,7 +69,7 @@ open build/SwLink.app    # 双击 App 即可运行,无需命令行
 > 构建产物是自包含的 `mac/build/SwLink.app`(依赖库与图标已打进包内,已做本地临时签名)。
 > 首次打开若被系统拦截,右键 → 打开即可。
 
-**不想编译**:直接下载预编译的 App(macOS x86_64,已内置 SDL2 / libusb / ffmpeg,Apple Silicon 需装 Rosetta):
+**不想编译**:直接下载预编译的 App(macOS arm64 / Apple Silicon,已内置 SDL2 / libusb / ffmpeg):
 
 ```sh
 curl -LO https://raw.githubusercontent.com/xbw12138/SwitchTools/main/dist/swlink-app-macos.zip
@@ -141,11 +141,12 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 
 ```sh
 # 按键注入:注入到前台应用,逗号可组合
-./build/swlink-cli key down                    # 方向键下(掌机模式无效,见下)
-./build/swlink-cli key stickl-left              # 左摇杆左 —— 掌机模式导航用这个
+./build/swlink-cli key stickl-down              # 左摇杆下推(不截图,导航/推动类界面)
+./build/swlink-cli key stickl-left              # 左摇杆左
+./build/swlink-cli key down                     # 方向键下(掌机模式无效,见下)
 ./build/swlink-cli key home                     # Home 主菜单
-./build/swlink-cli key capture                  # 截图(同 shot / stickl-down)
-./build/swlink-cli key stickl-left,a            # 组合:先左移再确认
+./build/swlink-cli key capture                  # 截图(同 shot)
+./build/swlink-cli key stickl-down,a            # 组合:下推后确认
 
 # 坐标点击:x/y 为屏幕物理像素(与截图 1:1)
 ./build/swlink-cli touch 640 360                # 点屏幕正中
@@ -157,16 +158,15 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 ./build/swlink-cli get /emuMMC/SD00/Nintendo/Album/2026/12/31/<名>.jpg ./s.jpg
 ```
 
-**三个必须知道的坑**(详见 [skill 说明](skills/swlink-cli/SKILL.md)):
+**三个必须知道的点**(详见 [skill 说明](skills/swlink-cli/SKILL.md)):
 
 - **掌机模式下方向键无效**:borealis 把 `HidNpadButton_Up/Down/Left/Right` 映射为
-  `None`,导航要用 `stickl-left` / `stickl-up`
-- **`stickr-*` 的 button 侧无效**:hiddbg 对 `buttons` 做 `0xfffffffff00fffff`
-  掩码,bit20-31 被清零。但 `analog_stick_r` 不经该掩码,模拟量照常写入 ——
-  依赖 axes 的应用可能反而能用
-- **`key stickl-down` 会同时截图和下推**:bit19 一位两义,`buttons` 被读作
-  Capture(截图),`analog_stick_l.y` 被读作摇杆下推,两条通道各自生效。
-  只想截图请用 `key capture`(行为相同,语义更准)
+  `None`,导航要用 `stickl-*`
+- **摇杆走模拟量**:1.7.0 起 `stickl-*` / `stickr-*` 八个方向只写
+  `analog_stick_l/r`,由 HID 自动合成应用侧伪方向键;不再碰 `buttons` 的
+  Home/Capture 位,所以左右摇杆都能用且无副作用
+- **CLI 与 sysmodule 必须一起升级**:1.7.0 起 `home`/`capture` 改用独立协议位
+  (bit24/25),旧版 CLI 配新版 sysmodule 会让 `capture` 变成摇杆下推
 
 > 三条自动化能力**只有 CLI 入口**,SwLink.app 图形界面没有对应按钮。
 > 完整按键表与验证脚本见 [skills/swlink-cli/](skills/swlink-cli/)。
@@ -218,7 +218,7 @@ mac/                         macOS 客户端(CMake 工程)
   scripts/bundle_app.sh      把依赖库打进 .app 并做本地签名
 skills/swlink-cli/           Agent skill:完整使用教程与能力边界
   SKILL.md                   前置条件、命令表、按键表、已知限制、排错速查
-  references/automation.md   按键/触摸实现机制、位语义撞位、系统键能力边界
+  references/automation.md   按键/触摸实现机制、HDLS 位布局、系统键能力边界
   references/protocol.md     协议细节与关键约束
   references/troubleshooting.md
   scripts/keys-test.sh       27 项按键注入验证(真机跑通)
