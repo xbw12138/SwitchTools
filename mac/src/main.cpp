@@ -51,6 +51,16 @@
 #define COL_VIDEO_BG    IM_COL32(  9, 10, 13,255)
 #define COL_ROW_SEL     IM_COL32( 82,142,255, 30)
 
+/* 注入操作在后台线程跑:FileClient::request 是同步阻塞的,而 key/touch
+   内部要睡 250ms 等应用完成一次 padUpdate。放 UI 线程会卡住整个 ImGui */
+static std::atomic<bool> g_injectBusy{false};
+static std::mutex g_injectMutex;      /* key/touch 与文件传输共用 ioMutex,别并发挤 */
+
+/* 按键名 -> SwlinkKey 意图位掩码,与 mac/src/cli.cpp 的 parseKey 同一套。
+   位定义见 protocol/swlink_protocol.h:bit0-15 实体键、bit16-23 摇杆方向
+   (只写模拟量)、bit24/25 系统键 */
+struct KeyBtn { const char* label; uint64_t mask; };
+
 /* ---------------- 全局状态 ---------------- */
 static UsbLink g_usbLink;
 static NetLink g_netLink;
@@ -159,7 +169,9 @@ static const char kUiCjk[] =
     "一上下不与两个中串为主乱了交产人以件任优会传位住体余作使侧便保信停先免入全共关内再写出击分切列创初删到制刷前剩功加务动助包化匹区协单卡即压原双取口只可台右同名后否含启命和响器固图在地址型塞填声处备复多大失头夹始字存安完定客容小尚局层屏屑展属工左已带帧帮常并序底度延建开归当录影径待忽态总息慎戏成或截户手才打执找把折护拖持指按换据排接提搜操支改数文断新无旧时是有未本机材束条板染查标栏样根检次正此每气没法流浏消渲游滤灯点版状率现理生用由画界留略的目直码硬确示秒称程稍空窗立端等管类系索级纸线终结绘给统编置能自致色节若菜行表装要视览角解计认让议设误请读调谨象败质跨路载输边过运进远连迟选递通速避部配采里重量钮锁错锚键长间阻除集需静面音页顶项顺顿预频题首独闭显回"
     "域网搜索中填再使没鉴权络抖丢来花睡眠"
     "无线连接同一正在局域网设备未发现可手动填写端口重新取消暂请确认格式无效"
-    "模式支持";
+    "模式支持"
+    /* 串流页按键区:摇杆/肩键/动作键等按钮标签用字 */
+    "摇杆肩扳机方向系统截图面键动作择";
 
 static void loadFonts()
 {
@@ -181,6 +193,12 @@ static void loadFonts()
     ImFontGlyphRangesBuilder builder;
     builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
     builder.AddText(kUiCjk);
+    /* 方向键按钮用 ←↑→↓ (U+2190..U+2193)。中文范围表和 kUiCjk 都不含它们,
+       缺字时 ImGui 把字形渲染成 '?' */
+    {
+        const ImWchar arrows[] = { 0x2190, 0x2193, 0 };
+        builder.AddRanges(arrows);
+    }
     builder.BuildRanges(&ranges);
 
     for (const char* path : kCandidates) {
@@ -856,6 +874,101 @@ static void drawSidebar()
 
 /* ---------------- 串流页 ---------------- */
 
+/* 注入一次按键或一次坐标点击。放后台线程:FileClient::request 是同步阻塞的,
+   key/touch 内部还要睡 250ms 等应用完成一次 padUpdate,留在 UI 线程会卡住
+   整个 ImGui。g_injectMutex 避免两次注入抢同一条文件通道。
+   先 clearError() 再排队:注入成功也要清掉上一条错误,否则报错会一直挂着 */
+static void sendKey(uint64_t mask)
+{
+    FileClient* files = g_files;
+    if (!files) { setError("请先连接 Switch"); return; }
+    clearError();
+    g_injectBusy = true;
+
+    std::thread([files, mask]() {
+        std::lock_guard<std::mutex> lk(g_injectMutex);
+        if (!files->key(mask))
+            setError(std::string("注入失败: ") + files->lastError());
+        g_injectBusy = false;
+    }).detach();
+}
+
+static void sendTouch(int x, int y)
+{
+    FileClient* files = g_files;
+    if (!files) { setError("请先连接 Switch"); return; }
+    clearError();
+    g_injectBusy = true;
+
+    std::thread([files, x, y]() {
+        std::lock_guard<std::mutex> lk(g_injectMutex);
+        if (!files->touch(x, y))
+            setError(std::string("点击失败: ") + files->lastError());
+        g_injectBusy = false;
+    }).detach();
+}
+
+/* 画面上的鼠标坐标 -> Switch 屏幕像素。
+   相册截图与掌机屏同为 1280x720、borealis 的 windowScale 也是 1,所以这里
+   按「画面实际绘制的矩形」归一化后乘 1280x720,不依赖 child 尺寸 */
+static bool touchFromMouse(const ImVec2& o, const ImVec2& size, int* x, int* y)
+{
+    const ImVec2 m = ImGui::GetIO().MousePos;
+    if (m.x < o.x || m.y < o.y || m.x >= o.x + size.x || m.y >= o.y + size.y)
+        return false;
+    const float fx = (m.x - o.x) / size.x;
+    const float fy = (m.y - o.y) / size.y;
+    *x = (int)(fx * 1280.0f + 0.5f);
+    *y = (int)(fy * 720.0f + 0.5f);
+    return true;
+}
+
+/* 按键按钮组。掌机模式下方向键被 borealis 映射为 None,导航实际靠摇杆方向,
+   所以左/右摇杆四个方向一并给出(走模拟量通道) */
+static void drawKeyButtons()
+{
+    struct Row { const char* caption; const KeyBtn* items; int count; };
+
+    static const KeyBtn kFaces[]  = { {"A", SWLINK_KEY_A}, {"B", SWLINK_KEY_B},
+                                      {"X", SWLINK_KEY_X}, {"Y", SWLINK_KEY_Y} };
+    static const KeyBtn kDpad[]   = { {"←", SWLINK_KEY_DPAD_LEFT}, {"↑", SWLINK_KEY_DPAD_UP},
+                                      {"→", SWLINK_KEY_DPAD_RIGHT}, {"↓", SWLINK_KEY_DPAD_DOWN} };
+    static const KeyBtn kShoulder[] = { {"L", SWLINK_KEY_L}, {"R", SWLINK_KEY_R},
+                                        {"ZL", SWLINK_KEY_ZL}, {"ZR", SWLINK_KEY_ZR} };
+    static const KeyBtn kStickL[] = { {"左←", SWLINK_KEY_STICK_L_LEFT},
+                                      {"左↑", SWLINK_KEY_STICK_L_UP},
+                                      {"左→", SWLINK_KEY_STICK_L_RIGHT},
+                                      {"左↓", SWLINK_KEY_STICK_L_DOWN} };
+    static const KeyBtn kStickR[] = { {"右←", SWLINK_KEY_STICK_R_LEFT},
+                                      {"右↑", SWLINK_KEY_STICK_R_UP},
+                                      {"右→", SWLINK_KEY_STICK_R_RIGHT},
+                                      {"右↓", SWLINK_KEY_STICK_R_DOWN} };
+    static const KeyBtn kSystem[] = { {"+", SWLINK_KEY_PLUS}, {"-", SWLINK_KEY_MINUS},
+                                      {"Home", SWLINK_KEY_HOME}, {"截图", SWLINK_KEY_CAPTURE} };
+
+    const Row rows[] = {
+        {"动作键",   kFaces,    4},
+        {"方向键",   kDpad,     4},
+        {"肩键扳机", kShoulder, 4},
+        {"左摇杆",   kStickL,   4},
+        {"右摇杆",   kStickR,   4},
+        {"开始/选择", kSystem,  4},
+    };
+
+    const float bw = 62.0f, bh = 30.0f, gap = 6.0f;
+
+    for (const Row& row : rows) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 2);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(COL_TEXT_FAINT), "%s", row.caption);
+        ImGui::SameLine(0, 12);
+        for (int i = 0; i < row.count; i++) {
+            if (i > 0) ImGui::SameLine(0, gap);
+            if (ImGui::Button(row.items[i].label, ImVec2(bw, bh)))
+                sendKey(row.items[i].mask);
+        }
+    }
+}
+
 /* ---------------- 独立串流窗口 ---------------- */
 
 static void closeVideoWindow()
@@ -1005,8 +1118,12 @@ static void drawStreamPage(SDL_Renderer* renderer)
     const std::string err = errorText();
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float errH = err.empty() ? 0.0f : 34.0f;
+
+    /* 按键区:画面下方一条,串流时可直接点。六组按钮各占一行,按 34px 行高
+       预留(30px 按钮 + 4px 间距),窗口太窄时 child 会出纵向滚动 */
+    const float keysH = g_connected ? (6 * 34.0f + 16.0f) : 0.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::BeginChild("##video", ImVec2(0, avail.y - errH), true,
+    ImGui::BeginChild("##video", ImVec2(0, avail.y - errH - keysH), true,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1036,6 +1153,14 @@ static void drawStreamPage(SDL_Renderer* renderer)
         if (h > inner.y) { h = inner.y; w = h * ar; }
         const ImVec2 o(ip.x + (inner.x - w) * 0.5f, ip.y + (inner.y - h) * 0.5f);
         dl->AddImage((ImTextureID)tex, o, ImVec2(o.x + w, o.y + h));
+
+        /* 画面即触屏:左键点在画面矩形内 -> 按 1280x720 反算 -> touch。
+           AddImage 不是交互项,所以直接用「鼠标在画面内 + 左键刚按下」判定。
+           点击只在画面 child 内才有效(ImGui 会把鼠标事件派给最上层的 item),
+           按键区在另一个 child 里,点按钮不会顺带触发 touch */
+        int tx = 0, ty = 0;
+        if (touchFromMouse(o, ImVec2(w, h), &tx, &ty) && ImGui::IsMouseClicked(0))
+            sendTouch(tx, ty);
     } else {
         const char* msg  = g_connected ? "等待画面…" : "还没有连接 Switch";
         const char* hint = g_connected
@@ -1078,6 +1203,15 @@ static void drawStreamPage(SDL_Renderer* renderer)
 
     ImGui::EndChild();
     ImGui::PopStyleVar();
+
+    /* 按键区:六组按钮,点了就发一次注入 */
+    if (g_connected) {
+        ImGui::Spacing();
+        ImGui::BeginChild("##keys", ImVec2(0, keysH - 8.0f), true,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        drawKeyButtons();
+        ImGui::EndChild();
+    }
 
     if (!err.empty()) {
         ImGui::Spacing();
