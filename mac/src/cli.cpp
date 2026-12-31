@@ -711,15 +711,32 @@ int main(int argc, char** argv)
     } else if (cmd == "key") {
         if (argc < 3) { usage(); ok = false; }
         else {
-            uint64_t buttons = 0;
-            if (!parseKey(argv[2], buttons)) {
-                ok = false;
-            } else {
+            /* 逗号 = 分步:一个 token 发一次,前一次抬起后才按下后一次。
+               整串 OR 成一个掩码会丢掉分步语义 —— down,a 本该是
+               「先下移再确认」,OR 起来就成了同时按。
+               parseKey 只做加号合成,这里自己按逗号拆 */
+            const std::string spec = argv[2];
+            size_t pos = 0;
+            while (pos <= spec.size()) {
+                size_t comma = spec.find(',', pos);
+                std::string token = spec.substr(pos, comma == std::string::npos
+                                                      ? std::string::npos : comma - pos);
+                if (comma == std::string::npos) pos = spec.size() + 1;
+                else pos = comma + 1;
+
+                token = trimSpaces(token);
+                if (token.empty()) continue;
+
+                uint64_t buttons = 0;
+                if (!parseCombo(token, buttons)) { ok = false; break; }
                 printf("注入按键 0x%llx\n", (unsigned long long)buttons);
-                ok = files.key(buttons);
-                if (!ok) fprintf(stderr, "注入失败: %s\n", files.lastError().c_str());
-                else printf("完成\n");
+                if (!files.key(buttons)) {
+                    fprintf(stderr, "注入失败: %s\n", files.lastError().c_str());
+                    ok = false;
+                    break;
+                }
             }
+            if (ok) printf("完成\n");
         }
     } else if (cmd == "keydown" || cmd == "keyup") {
         /* key 是 250ms 脉冲,打游戏移动/开火需要持续输入:keydown 之后一直
