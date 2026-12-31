@@ -9,6 +9,8 @@
 #include "file_client.hpp"
 #include "../../protocol/swlink_protocol.h"
 
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +20,7 @@
 
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static void usage()
 {
@@ -38,6 +41,14 @@ static void usage()
         "  mv    <远端旧> <远端新>\n"
         "  df                            显示 SD 卡容量\n"
         "  key   <按键>                 注入按键到前台应用(见下表,可逗号组合)\n"
+        "        keydown <按键>          持续按住(打游戏移动/开火需要)\n"
+        "        keyup   <按键>          释放\n"
+        "  auto  <按键脚本>              循环下发脚本,直到 --for 秒数或 Ctrl-C\n"
+        "        --for <秒>              auto 跑多久;不填则一直跑到 Ctrl-C\n"
+        "  act   <按键脚本>              按顺序走一遍脚本就退出(不循环)\n"
+        "        (以上均只走文件通道,不开串流 —— 按键与画面完全解耦)\n"
+        "  stick <lx> <ly> [rx] [ry]    摇杆模拟量(-32767..32767)\n"
+        "                               方向键写死满量程,轻推慢走要走这个\n"
         "  touch <x> <y>                注入坐标点击(屏幕像素坐标)\n"
         "        --save <路径>          点击后存一张截图到该路径\n"
         "        --norm                 把 x/y 当 0-1 归一化值(乘 1280x720)\n"
@@ -47,7 +58,8 @@ static void usage()
         "        stickl-{left,up,right,down}     左摇杆方向(写模拟量)\n"
         "        stickr-{left,up,right,down}     右摇杆方向(写模拟量)\n"
         "        home capture(= shot)            系统键\n"
-        "        组合示例 key down,a = 先下移再确认\n"
+        "        加号 = 同时按  key l+r          一次按下 L 和 R\n"
+        "        逗号 = 分步按  key down,a       先下移再确认\n"
         "\n"
         "注意:注入对 AnyCloud 与系统主菜单均已验证生效。掌机模式下\n"
         "        borealis 把方向键映射为 None,导航请用 stickl-*。\n"
@@ -62,12 +74,19 @@ static void usage()
         "  swlink-cli --host 192.168.31.164 ls /switch\n"
         "  swlink-cli key down\n"
         "  swlink-cli key down,a\n"
+        "  swlink-cli key l+r\n"
+        "  swlink-cli keydown stickl-right\n"
+        "  swlink-cli stick 16000 0          # 轻推右走\n"
+        "  swlink-cli stick 32767 0          # 推满冲刺\n"
+        "  swlink-cli auto \"hold:stickl-right, a, wait:300\" --for 10\n"
+        "  swlink-cli act \"down,a,stickl-right\"\n"
         "  swlink-cli touch 640 360\n"
         "  swlink-cli launch ./cloud.nro\n");
 }
 
-/* 按键名 -> SwlinkKey 意图位掩码。可逗号组合一次按多个键 */
-static bool parseKey(const std::string& spec, uint64_t& out)
+/* 按键名 -> SwlinkKey 意图位掩码。
+   逗号 = 分成多步(先按 a 再按 b);加号 = 合成一步同时按下(l+r) */
+static bool parseOneKey(const std::string& token, uint64_t& out)
 {
     static const struct { const char* name; uint64_t mask; } kMap[] = {
         { "a", SWLINK_KEY_A },           { "b", SWLINK_KEY_B },
@@ -91,30 +110,221 @@ static bool parseKey(const std::string& spec, uint64_t& out)
         { "stickr-down", SWLINK_KEY_STICK_R_DOWN },
     };
 
+    for (const auto& m : kMap) {
+        if (token == m.name) { out |= m.mask; return true; }
+    }
+    fprintf(stderr, "未知按键: %s\n", token.c_str());
+    return false;
+}
+
+/* 去首尾空白。fgets 会带回换行,所以 \r\n 也要去掉,
+   否则 "help\n" != "help",命令永远匹配不上 */
+static std::string trimSpaces(const std::string& s)
+{
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return {};
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+/* 按加号拆成多个键,OR 成一个位掩码 = 一次同时按下。
+   设备端 handleKey 本来就是一次写整个 buttons 位掩码,所以组合键
+   天然支持,不需要多次下发 */
+static bool parseCombo(const std::string& token, uint64_t& out)
+{
+    size_t pos = 0;
+    bool any = false;
+    while (pos <= token.size()) {
+        size_t plus = token.find('+', pos);
+        std::string part = token.substr(pos, plus == std::string::npos ? std::string::npos : plus - pos);
+        part = trimSpaces(part);
+
+        if (!part.empty()) {
+            if (!parseOneKey(part, out)) return false;
+            any = true;
+        }
+        if (plus == std::string::npos) break;
+        pos = plus + 1;
+    }
+    return any;
+}
+
+/* 按逗号拆成多个 token(每个 token 可再用 + 合成同时按) */
+static bool parseKey(const std::string& spec, uint64_t& out)
+{
     size_t pos = 0;
     bool any = false;
     while (pos <= spec.size()) {
         size_t comma = spec.find(',', pos);
         std::string token = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
-        /* 去空白 */
-        size_t b = token.find_first_not_of(" \t");
-        size_t e = token.find_last_not_of(" \t");
-        if (b != std::string::npos) token = token.substr(b, e - b + 1);
+        token = trimSpaces(token);
 
-        if (!token.empty()) {
-            bool matched = false;
-            for (const auto& m : kMap) {
-                if (token == m.name) { out |= m.mask; matched = true; any = true; break; }
-            }
-            if (!matched) {
-                fprintf(stderr, "未知按键: %s\n", token.c_str());
-                return false;
-            }
-        }
+        if (!token.empty()) any = parseCombo(token, out);
+
         if (comma == std::string::npos) break;
         pos = comma + 1;
     }
     return any;
+}
+
+/* ---------------- auto / act 的按键脚本 ----------------
+   脚本项(逗号分隔):
+     <键>              脉冲按一下(设备端 250ms 自动放)
+     hold:<键>         持续按住(keydown)
+     rel:<键>          释放(keyup)
+     wait:<毫秒>       纯等待
+     stick:<lx>,<ly>   摇杆模拟量(轻推慢走;方向键只会满量程)
+   例: auto "hold:stick:16000,0, a, wait:300, y, wait:200"
+      = 轻推右走 → 跳 → 等 300ms → 开火 → 等 200ms → 循环 */
+
+struct AutoStep {
+    /* 动作:0=脉冲 1=按下 2=释放 3=等待 */
+    int kind;
+    /* 目标:0=按键(用 buttons) 1=摇杆(用 lx/ly/rx/ry)。
+       与 kind 分开两个字段,是因为 hold:stick:… 要同时表达
+       「持续按住」与「推摇杆」,一个字段装不下两维 */
+    bool stick;
+    uint64_t buttons;
+    int ms;
+    int32_t lx, ly, rx, ry;
+};
+
+static bool parseAutoScript(const std::string& spec, std::vector<AutoStep>& out)
+{
+    out.clear();
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        size_t comma = spec.find(',', pos);
+        std::string token = spec.substr(pos, comma == std::string::npos
+                                                  ? std::string::npos : comma - pos);
+        if (comma == std::string::npos) pos = spec.size() + 1;
+        else pos = comma + 1;
+
+        token = trimSpaces(token);
+        if (token.empty()) continue;
+
+        AutoStep st = { 0, false, 0, 0, 0, 0, 0, 0 };
+        std::string body = token;
+
+        /* hold:/rel: 可以套在摇杆项上(hold:stick:16000x0 = 一直轻推),
+           故先剥掉这层前缀,再判断剩下的是摇杆还是按键 */
+        if (body.compare(0, 5, "hold:") == 0) { st.kind = 1; body = body.substr(5); }
+        else if (body.compare(0, 4, "rel:") == 0) { st.kind = 2; body = body.substr(4); }
+
+        if (body.compare(0, 6, "stick:") == 0) {
+            /* 分量之间用 x 分隔(stick:16000x0),不能用逗号 —— 逗号是脚本项
+               的分隔符,会被外层先拆掉。可只写左摇杆两项,也可写四项 */
+            st.stick = true;
+            if (st.kind == 0) st.kind = 4;   /* 无 hold:/rel: 前缀 = 脉冲 */
+            const std::string rest = trimSpaces(body.substr(6));
+            int v[4] = { 0, 0, 0, 0 };
+            int n = 0;
+            size_t p = 0;
+            while (n < 4) {
+                size_t xx = rest.find('x', p);
+                std::string part = xx == std::string::npos
+                    ? rest.substr(p) : rest.substr(p, xx - p);
+                part = trimSpaces(part);
+                if (!part.empty()) v[n++] = atoi(part.c_str());
+                if (xx == std::string::npos) break;
+                p = xx + 1;
+            }
+            if (n == 0) return false;
+            st.lx = v[0]; st.ly = v[1]; st.rx = v[2]; st.ry = v[3];
+        } else if (body.compare(0, 5, "wait:") == 0) {
+            st.kind = 3;
+            st.ms = atoi(body.substr(5).c_str());
+            if (st.ms <= 0) st.ms = 1;
+        } else {
+            /* 按键名。kind 已由 hold:/rel: 设好,否则是脉冲 */
+            if (!parseKey(body, st.buttons)) return false;
+        }
+        out.push_back(st);
+    }
+    return !out.empty();
+}
+
+/* Ctrl-C 停止标志。循环靠它及时退出 —— 没有的话要等下一个按键发完
+   才看得到信号,人会觉得「按了没反应」 */
+static volatile sig_atomic_t g_stop = 0;
+static void onSigInt(int) { g_stop = 1; }
+static bool stopRequested() { return g_stop != 0; }
+
+static uint64_t nowMsMono()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/* 下发一步。auto 与 act 共用,故抽出来 —— 两边的差别只在「循环还是一次性」,
+   发法完全相同。返回 false 表示这一步失败 */
+static bool sendStep(FileClient& files, const AutoStep& st, bool quiet)
+{
+    /* 两个维度分开:mode 来自 hold:/rel: 前缀(没前缀就是脉冲),
+       目标由 stick 决定。故 hold:stick:… 能表达「一直轻推」 */
+    const int mode = st.kind == 1 ? 1 : (st.kind == 2 ? 2 : 0);
+
+    bool ok;
+    if (st.stick) {
+        ok = files.stick(st.lx, st.ly, st.rx, st.ry, mode);
+        if (!ok && !quiet)
+            fprintf(stderr, "摇杆 L(%d,%d) R(%d,%d) 失败: %s\n",
+                    st.lx, st.ly, st.rx, st.ry, files.lastError().c_str());
+    } else {
+        const char* tag = mode == 1 ? "按下" : (mode == 2 ? "松开" : "脉冲");
+        ok = mode == 1 ? files.keyDown(st.buttons)
+           : mode == 2 ? files.keyUp(st.buttons)
+                       : files.key(st.buttons);
+        if (!ok && !quiet)
+            fprintf(stderr, "%s 0x%llx 失败: %s\n", tag,
+                    (unsigned long long)st.buttons, files.lastError().c_str());
+    }
+    return ok;
+}
+
+/* 循环下发脚本,直到 forSeconds 秒后或 Ctrl-C。
+   步与步之间留 40ms:不留的话整个脚本在几十毫秒内跑完一圈,设备端
+   hiddbg 每次都要一次 IPC,高频下发实测会把 sysmodule 打崩
+   (2168-0008 / 0x10a8 assert) */
+static bool runAuto(FileClient& files, const std::vector<AutoStep>& steps, int forSeconds)
+{
+    char hint[32] = "";
+    if (forSeconds > 0) snprintf(hint, sizeof(hint), " %d 秒", forSeconds);
+    printf("开始循环 %zu 步%s,Ctrl-C 停止\n", steps.size(), hint);
+
+    const uint64_t startMs = nowMsMono();
+    size_t idx = 0;
+    uint64_t nextAt = 0;
+    int n = 0;
+    /* 同样的错误只说一次:每步 40ms,成功也打会瞬间刷满屏 */
+    const char* lastErr = nullptr;
+
+    while (!stopRequested()) {
+        if (forSeconds > 0 && (double)(nowMsMono() - startMs) / 1000.0 > forSeconds)
+            break;
+        if (nowMsMono() < nextAt) { usleep(20 * 1000); continue; }
+
+        const AutoStep& st = steps[idx];
+        if (st.kind == 3) {
+            nextAt = nowMsMono() + (uint64_t)st.ms;
+        } else {
+            /* quiet = true:每步 40ms,失败也打会瞬间刷满屏。
+               同样的错误只说一次,恢复后再说下一次 */
+            const bool ok = sendStep(files, st, true);
+            const char* e = ok ? nullptr : files.lastError().c_str();
+            if (e && (!lastErr || strcmp(lastErr, e) != 0)) {
+                lastErr = e;
+                fprintf(stderr, "%s\n", e);
+            } else if (ok) {
+                lastErr = nullptr;
+            }
+            nextAt = nowMsMono() + 40;
+        }
+        idx = (idx + 1) % steps.size();
+        n++;
+    }
+    printf("共下发 %d 步\n", n);
+    return true;
 }
 
 /* Switch 掌机屏物理分辨率。相册截图与之 1:1(实测 1280x720),
@@ -323,6 +533,7 @@ int main(int argc, char** argv)
     uint16_t filePort = 0;
     std::string saveShot;    /* --save:点击后把截图拉到本地 */
     bool normCoord = false;  /* --norm:把 x/y 当 0-1 归一化值 */
+    int autoFor = 0;         /* --for:auto 循环多少秒后停,0 = 直到 Ctrl-C */
     std::vector<char*> args;
     args.push_back(argv[0]);
     for (int i = 1; i < argc; ++i) {
@@ -353,12 +564,24 @@ int main(int argc, char** argv)
             saveShot = a.substr(7);
         } else if (a == "--norm") {
             normCoord = true;
+        } else if (a == "--for") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--for 需要秒数\n");
+                return 1;
+            }
+            autoFor = atoi(argv[++i]);
+        } else if (a.rfind("--for=", 0) == 0) {
+            autoFor = atoi(a.c_str() + 6);
         } else {
             args.push_back(argv[i]);
         }
     }
     argc = (int)args.size();
     argv = args.data();
+
+    /* Ctrl-C 要能被 auto 循环读到 —— 默认处置直接杀进程,
+       还会留下没清理的连接 */
+    signal(SIGINT, onSigInt);
 
     if (argc < 2) {
         usage();
@@ -498,6 +721,63 @@ int main(int argc, char** argv)
                 else printf("完成\n");
             }
         }
+    } else if (cmd == "keydown" || cmd == "keyup") {
+        /* key 是 250ms 脉冲,打游戏移动/开火需要持续输入:keydown 之后一直
+           保持,keyup 才松开。两者与 key 一样只走文件通道,不开串流 */
+        if (argc < 3) { usage(); ok = false; }
+        else {
+            uint64_t buttons = 0;
+            if (!parseKey(argv[2], buttons)) ok = false;
+            else {
+                const bool down = cmd == "keydown";
+                ok = down ? files.keyDown(buttons) : files.keyUp(buttons);
+                if (!ok)
+                    fprintf(stderr, "%s失败: %s\n", down ? "按下" : "松开",
+                            files.lastError().c_str());
+                else
+                    printf("%s 0x%llx,完成\n", down ? "按下" : "松开",
+                           (unsigned long long)buttons);
+            }
+        }
+    } else if (cmd == "auto") {
+        /* 循环下发脚本直到 --for 秒数或 Ctrl-C。参考 MiniSkydive 的
+           「持续观察 + 快速动作」循环 —— 打游戏要的就是这个。
+           同样只走文件通道,不碰串流 */
+        std::vector<AutoStep> steps;
+        if (argc < 3 || !parseAutoScript(argv[2], steps)) {
+            fprintf(stderr, "用法: auto <按键脚本> [--for 秒]\n");
+            fprintf(stderr, "  例: auto \"hold:stick:16000x0, a, wait:300\" --for 10\n");
+            fprintf(stderr, "  项: 键=脉冲  hold:键=按住  rel:键=释放  wait:毫秒=等待\n");
+            fprintf(stderr, "      stick:lx×ly(或 lx×ly×rx×ry)=摇杆模拟量\n");
+            ok = false;
+        } else if (runAuto(files, steps, autoFor)) {
+            ok = true;
+        } else {
+            ok = false;
+        }
+    } else if (cmd == "act") {
+        /* 与 auto 的区别:act 按顺序把脚本走完一遍就退出,不循环。
+           适合「进菜单 → 确认 → 选人」这种确定的一次性序列 */
+        std::vector<AutoStep> steps;
+        if (argc < 3 || !parseAutoScript(argv[2], steps)) {
+            fprintf(stderr, "用法: act <按键脚本>\n");
+            fprintf(stderr, "  例: act \"down,a,stick:16000x0\"\n");
+            fprintf(stderr, "  项: 键=脉冲  hold:键=按住  rel:键=释放  wait:毫秒=等待\n");
+            fprintf(stderr, "      stick:lx×ly(或 lx×ly×rx×ry)=摇杆模拟量\n");
+            ok = false;
+        } else {
+            ok = true;
+            for (const AutoStep& st : steps) {
+                if (stopRequested()) break;
+                if (st.kind == 3) { usleep(st.ms * 1000); continue; }
+                /* 一次性序列:每步都出声,好对上是哪一步没到位 */
+                if (!sendStep(files, st, false)) { ok = false; break; }
+                if (st.stick)
+                    printf("摇杆 L(%d,%d) R(%d,%d)\n", st.lx, st.ly, st.rx, st.ry);
+                else
+                    printf("按键 0x%llx\n", (unsigned long long)st.buttons);
+            }
+        }
     } else if (cmd == "touch") {
         if (argc < 4) { usage(); ok = false; }
         else {
@@ -525,6 +805,22 @@ int main(int argc, char** argv)
                     printf("截图 -> %s\n", saveShot.c_str());
                 }
             }
+        }
+    } else if (cmd == "stick") {
+        /* 摇杆模拟量。与八方向键名(stickl-right)的区别是幅度可控:
+           方向键写死满量程,等于永远在冲刺,轻推慢走做不到。
+             stick <lx> <ly>            只写左摇杆(右摇杆归零)
+             stick <lx> <ly> <rx> <ry>  两个摇杆都写
+           分量范围 -32767..32767;y 轴向下为正(Switch 原始约定) */
+        if (argc < 4) { usage(); ok = false; }
+        else {
+            int lx = atoi(argv[2]), ly = atoi(argv[3]);
+            int rx = argc > 4 ? atoi(argv[4]) : 0;
+            int ry = argc > 5 ? atoi(argv[5]) : 0;
+            printf("注入摇杆 L(%d,%d) R(%d,%d)\n", lx, ly, rx, ry);
+            ok = files.stick(lx, ly, rx, ry);
+            if (!ok) fprintf(stderr, "注入失败: %s\n", files.lastError().c_str());
+            else printf("完成\n");
         }
     } else if (cmd == "df") {
         uint64_t total = 0, freeSpace = 0;

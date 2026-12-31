@@ -285,11 +285,33 @@ bool FileClient::key(uint64_t buttons)
     return request(SwlinkFt_Key, buttons, 0, {}, out);
 }
 
+bool FileClient::keyDown(uint64_t buttons)
+{
+    std::vector<uint8_t> out;
+    return request(SwlinkFt_Key, buttons, 1, {}, out);
+}
+
+bool FileClient::keyUp(uint64_t buttons)
+{
+    std::vector<uint8_t> out;
+    return request(SwlinkFt_Key, buttons, 2, {}, out);
+}
+
 bool FileClient::touch(int x, int y)
 {
     std::vector<uint8_t> out;
     /* x/y 复用 offset/size 两个 u64 字段:单点坐标不需要 payload */
     return request(SwlinkFt_Touch, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, {}, out);
+}
+
+bool FileClient::stick(int lx, int ly, int rx, int ry, int mode)
+{
+    /* 四个 s32 走 payload:header 的 offset 已被按键位掩码占满,塞不下 */
+    std::vector<uint8_t> payload(sizeof(int32_t) * 4);
+    const int32_t v[4] = { lx, ly, rx, ry };
+    memcpy(payload.data(), v, sizeof(v));
+    std::vector<uint8_t> out;
+    return request(SwlinkFt_Stick, 0, (uint64_t)mode, payload, out);
 }
 
 bool FileClient::launch(const std::string& remotePath, const std::string& args)

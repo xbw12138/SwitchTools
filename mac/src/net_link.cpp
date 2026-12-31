@@ -239,6 +239,8 @@ bool NetLink::handshake(bool wantVideo, bool wantAudio, uint8_t audioBatching, i
 
     SwlinkHandshakeRequest req = {};
     req.magic = SWLINK_HANDSHAKE_MAGIC;
+    /* 设备端校验 req.proto_ver != ('0' | ('1' << 8))。
+       实测主机端必须写 0x3130 才能过;写成 '0' | ('1'<<8) 会得 code=2 */
     req.proto_ver = ('1' << 8) | '0';
     req.want_video = wantVideo ? 1 : 0;
     req.want_audio = wantAudio ? 1 : 0;

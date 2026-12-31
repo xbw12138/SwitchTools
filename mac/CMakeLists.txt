@@ -39,6 +39,7 @@ add_executable(swlink
 target_include_directories(swlink PRIVATE
     ${IMGUI_DIR}
     ${IMGUI_DIR}/backends
+    ${CMAKE_SOURCE_DIR}/third_party
     ${SDL2_INCLUDE_DIRS}
     ${LIBUSB_INCLUDE_DIRS}
     ${AVCODEC_INCLUDE_DIRS}
@@ -59,7 +60,9 @@ target_link_libraries(swlink PRIVATE
     ${AVUTIL_LIBRARIES}
 )
 
-# ---- 命令行工具:通过 USB/局域网操作 SD 卡(含 NRO 推送) ----
+# ---- 命令行工具:文件通道 + 按键注入 ----
+# 只有文件操作与按键,故不再编入 stream_client/video_decoder:
+# CLI 因此只依赖 libusb,FFmpeg 与 SDL2 是 App 的事
 add_executable(swlink-cli
     src/cli.cpp
     src/usb_link.cpp
@@ -67,9 +70,15 @@ add_executable(swlink-cli
     src/file_client.cpp
 )
 
-target_include_directories(swlink-cli PRIVATE ${LIBUSB_INCLUDE_DIRS})
-target_link_directories(swlink-cli PRIVATE ${LIBUSB_LIBRARY_DIRS})
-target_link_libraries(swlink-cli PRIVATE ${LIBUSB_LIBRARIES})
+target_include_directories(swlink-cli PRIVATE
+    ${LIBUSB_INCLUDE_DIRS}
+)
+target_link_directories(swlink-cli PRIVATE
+    ${LIBUSB_LIBRARY_DIRS}
+)
+target_link_libraries(swlink-cli PRIVATE
+    ${LIBUSB_LIBRARIES}
+)
 
 # ---- 打包成可直接双击的 SwLink.app ----
 set_target_properties(swlink PROPERTIES

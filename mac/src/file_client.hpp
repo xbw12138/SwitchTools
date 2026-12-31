@@ -37,8 +37,15 @@ public:
 
     /* 注入一次按键到前台应用(buttons = SWLINK_KEY_* 位掩码) */
     bool key(uint64_t buttons);
+    /* 持续按住(KeyDown),直到 keyUp 才释放。打游戏移动/开火需要持续输入 */
+    bool keyDown(uint64_t buttons);
+    /* 释放之前 keyDown 的按键 */
+    bool keyUp(uint64_t buttons);
     /* 注入一次坐标点击:x/y 为屏幕像素坐标,走 hiddbg 的 TouchScreen AutoPilot */
     bool touch(int x, int y);
+    /* 摇杆模拟量:四个分量各 -32767..32767,mode 同 key/keyDown/keyUp。
+       八方向名(stickl-right)只会写满量程,轻推慢走要走这个 */
+    bool stick(int lx, int ly, int rx, int ry, int mode = 0);
     /* 启动 nro:envSetNextLoad 写「下一次加载」提示,由 loader 消费 */
     bool launch(const std::string& remotePath, const std::string& args);
 
