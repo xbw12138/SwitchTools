@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Switch 虚拟手柄覆盖层</title>
+<style>
+/* ---- 尺寸全部走 CSS 变量,滑杆实时改 ---- */
+:root {
+  --key: 56px;            /* 动作键 / 方向键边长 */
+  --gap: 10px;            /* 键间距 */
+  --edge: 26px;           /* 安全区 */
+  --opacity: 0.66;        /* 默认不透明度 */
+  --stick: 126px;         /* 摇杆盘直径 */
+  --knob: 64px;           /* 摇杆帽直径 */
+  --shoulder-w: 92px;
+  --shoulder-h: 35px;
+  --center: 44px;         /* 系统键 */
+  --press-ms: 80ms;
+  --accent: #00c3e3;
+  --press-scale: 0.94;
+}
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+html, body {
+  margin: 0; height: 100%;
+  background: #0b0e14;
+  color: #e8eef6;
+  font: 14px/1.5 -apple-system, "PingFang SC", system-ui, sans-serif;
+  overflow: hidden;
+  /* 触屏时禁止双击缩放与拖动选中,否则连按会触发浏览器手势 */
+  touch-action: none;
+  user-select: none;
+}
+
+/* ---- 画布:1280x720 绝对定位,按窗口等比缩放 ----
+   规格给的是绝对像素,直接铺满窗口会在非 16:9 时错位,故用 transform 缩放 */
+#stage {
+  position: absolute;
+  left: 50%; top: 50%;
+  width: 1280px; height: 720px;
+  transform-origin: center center;
+}
+
+/* ---- 通用按键 ---- */
+.key {
+  position: absolute;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(255,255,255,0.10);
+  border: 1px solid rgba(255,255,255,0.26);
+  color: #fff;
+  font-weight: 600;
+  opacity: var(--opacity);
+  cursor: pointer;
+  transition: opacity var(--press-ms) ease,
+              transform var(--press-ms) ease,
+              background var(--press-ms) ease,
+              box-shadow var(--press-ms) ease;
+  backdrop-filter: blur(6px);
+}
+.key.pressed {
+  opacity: 0.9;
+  transform: scale(var(--press-scale));
+  background: rgba(0,195,227,0.55);
+  box-shadow: 0 0 0 2px rgba(0,195,227,0.55), 0 0 22px rgba(0,195,227,0.45);
+}
+
+/* 动作键:圆 */
+.round { border-radius: 50%; width: var(--key); height: var(--key); font-size: 20px; }
+/* 方向键:小圆角 */
+.dpad  { border-radius: 12px; width: var(--key); height: var(--key); font-size: 20px; }
+/* 十字键中心:不响应点击 */
+.hub   { border-radius: 12px; width: var(--key); height: var(--key);
+         background: rgba(255,255,255,0.05); border-color: rgba(255,255,255,0.12);
+         cursor: default; }
+/* 肩键:长条 */
+.shoulder {
+  border-radius: 12px;
+  width: var(--shoulder-w); height: var(--shoulder-h);
+  font-size: 15px; letter-spacing: 0.5px;
+}
+/* 系统键 */
+.center { border-radius: 14px; width: var(--center); height: var(--center); font-size: 18px; }
+
+/* ---- 摇杆 ---- */
+.stick {
+  position: absolute;
+  width: var(--stick); height: var(--stick);
+  border-radius: 50%;
+  background: rgba(255,255,255,0.06);
+  border: 1px solid rgba(255,255,255,0.18);
+  touch-action: none;
+}
+.stick .knob {
+  position: absolute;
+  left: 50%; top: 50%;
+  width: var(--knob); height: var(--knob);
+  margin: calc(var(--knob) / -2) 0 0 calc(var(--knob) / -2);
+  border-radius: 50%;
+  /* 立体感:上亮下暗的线性渐变,模拟受光面 */
+  background: linear-gradient(180deg, #f2f5fa, #b9c2d1);
+  box-shadow: 0 4px 10px rgba(0,0,0,0.45), inset 0 -2px 4px rgba(0,0,0,0.12);
+  pointer-events: none;
+  transition: transform 60ms ease-out;
+}
+.stick.dragging .knob { transition: none; }
+/* 十字准线:给出归中参照 */
+.stick::before, .stick::after {
+  content: ''; position: absolute; background: rgba(255,255,255,0.12);
+}
+.stick::before { left: 18%; right: 18%; top: 50%; height: 1px; }
+.stick::after  { top: 18%; bottom: 18%; left: 50%; width: 1px; }
+
+/* ---- 安全区参考线 ---- */
+#safeGuide {
+  position: absolute;
+  inset: var(--edge);
+  border: 1px dashed rgba(0,195,227,0.45);
+  border-radius: 18px;
+  pointer-events: none;
+}
+body:not(.show-safe) #safeGuide { display: none; }
+
+/* ---- 控制面板 ---- */
+#panel {
+  position: fixed; right: 14px; top: 14px;
+  width: 232px; padding: 12px 14px;
+  background: rgba(17,20,26,0.92);
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 12px;
+  font-size: 12px;
+  backdrop-filter: blur(10px);
+}
+#panel h1 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: #9aa4b4; }
+#panel label { display: block; margin: 7px 0 2px; color: #8d97a8; }
+#panel input[type=range] { width: 100%; accent-color: var(--accent); }
+#panel .row { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+#panel button {
+  flex: 1 1 46%; padding: 6px 4px;
+  background: rgba(255,255,255,0.08);
+  border: 1px solid rgba(255,255,255,0.16);
+  border-radius: 8px; color: #e8eef6;
+  font-size: 12px; cursor: pointer;
+}
+#panel button.on { background: rgba(0,195,227,0.28); border-color: rgba(0,195,227,0.6); }
+#readout {
+  margin-top: 10px; padding-top: 9px;
+  border-top: 1px solid rgba(255,255,255,0.1);
+  color: #7d8798; font-variant-numeric: tabular-nums; white-space: pre-line;
+}
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <div id="safeGuide"></div>
+
+  <!-- 肩键:ZL/L 靠左,R/ZR 靠右。镜像时整组交换锚点 -->
+  <div class="key shoulder" data-id="ZL" data-label="ZL" style="left:26px;  top:26px">ZL</div>
+  <div class="key shoulder" data-id="L"  data-label="L"  style="left:124px; top:26px">L</div>
+  <div class="key shoulder" data-id="R"  data-label="R"  style="left:1064px; top:26px">R</div>
+  <div class="key shoulder" data-id="ZR" data-label="ZR" style="left:1162px; top:26px">ZR</div>
+
+  <!-- 左摇杆在上、十字键在下(Switch 物理布局) -->
+  <div class="stick" id="stickL" data-axis="left" style="left:36px; top:403px">
+    <div class="knob"></div>
+  </div>
+  <div class="key dpad" data-id="UP"    data-label="↑" style="left:71px;  top:548px">↑</div>
+  <div class="key dpad" data-id="LEFT"  data-label="←" style="left:26px;  top:593px">←</div>
+  <div class="key hub"                                    style="left:71px;  top:593px"></div>
+  <div class="key dpad" data-id="RIGHT" data-label="→" style="left:116px; top:593px">→</div>
+  <div class="key dpad" data-id="DOWN"  data-label="↓" style="left:71px;  top:638px">↓</div>
+
+  <!-- ABXY 在上、右摇杆在下;Y上 / X左 / B下 / A右 -->
+  <div class="key round" data-id="Y" data-label="Y" data-color="#f5c542" style="left:1153px; top:403px">Y</div>
+  <div class="key round" data-id="X" data-label="X" data-color="#4a90e2" style="left:1108px; top:448px">X</div>
+  <div class="key round" data-id="B" data-label="B" data-color="#eb5757" style="left:1153px; top:493px">B</div>
+  <div class="key round" data-id="A" data-label="A" data-color="#50c878" style="left:1198px; top:448px">A</div>
+  <div class="stick" id="stickR" data-axis="right" style="left:1118px; top:568px">
+    <div class="knob"></div>
+  </div>
+
+  <!-- 系统键:− ⌂ ▣ + -->
+  <div class="key center" data-id="MINUS"   data-label="−" style="left:531px; top:639px">−</div>
+  <div class="key center" data-id="HOME"    data-label="⌂" style="left:589px; top:639px">⌂</div>
+  <div class="key center" data-id="CAPTURE" data-label="▣" style="left:647px; top:639px">▣</div>
+  <div class="key center" data-id="PLUS"    data-label="+" style="left:705px; top:639px">+</div>
+</div>
+
+<div id="panel">
+  <h1>虚拟手柄覆盖层</h1>
+
+  <label>按键尺寸 <span id="vKey">56</span>px</label>
+  <input type="range" id="sKey" min="44" max="72" step="1" value="56">
+
+  <label>按键间距 <span id="vGap">10</span>px</label>
+  <input type="range" id="sGap" min="4" max="24" step="1" value="10">
+
+  <label>安全区 <span id="vEdge">26</span>px</label>
+  <input type="range" id="sEdge" min="8" max="60" step="1" value="26">
+
+  <label>不透明度 <span id="vOpacity">0.66</span></label>
+  <input type="range" id="sOpacity" min="0.2" max="1" step="0.02" value="0.66">
+
+  <label>摇杆直径 <span id="vStick">126</span>px</label>
+  <input type="range" id="sStick" min="90" max="160" step="1" value="126">
+
+  <div class="row">
+    <button id="bSafe">安全区</button>
+    <button id="bShoulder" class="on">肩键</button>
+    <button id="bMirror">左撇子</button>
+  </div>
+
+  <div id="readout">—</div>
+</div>
+
+<script>
+/* ============================================================
+   Switch 虚拟手柄覆盖层
+   规格:画布 1280x720,坐标即绝对像素
+
+   三条实现要点,都是踩过坑才这么写的:
+
+   1. 多指同按 —— 用 pointerId 分别跟踪。pointerdown 时
+      setPointerCapture,后续 move/up 只会派给这个键,不会串到别的键上。
+      复位必须挂齐 pointerup / pointercancel / lostpointercapture 三个事件:
+      手指划出屏幕边缘只触发 pointercancel,漏掉它就永久卡在按下态。
+
+   2. 摇杆输出模拟量 —— 归一化后做死区重映射:
+      mag < dz ? 0 : (mag - dz) / (1 - dz)
+      死区吃掉抖动,重映射让推过死区后立刻能到满量程。
+      angle 与 magnitude 分开输出,调用方自己决定怎么用。
+
+   3. 画布缩放 —— 规格是 1280x720 绝对坐标,窗口不是 16:9 时直接铺满会错位,
+      故用 transform: scale 等比缩放整个 #stage。
+   ============================================================ */
+
+/* ---- emit 钩子 ----
+   业务输入层接这里。type ∈ {press, release, stick}。
+   press/release 的 payload 带 id 与 label;stick 带 axis 与 {angle, magnitude} */
+function emit(type, payload) {
+  lastEmit = { type: type, payload: payload };
+  paintReadout();
+}
+
+/* ---- 状态 ---- */
+let lastEmit = null;
+/* 按住中的键 -> 占住它的 pointerId。一张表就能支持任意多指 */
+const heldBy = new Map();
+
+/* ============================================================
+   按键:Pointer Events + setPointerCapture
+   ============================================================ */
+document.querySelectorAll('.key[data-id]').forEach(function (el) {
+  const id = el.dataset.id;
+
+  function press(e) {
+    el.setPointerCapture(e.pointerId);
+    heldBy.set(id, e.pointerId);
+    el.classList.add('pressed');
+    emit('press', { id: id, label: el.dataset.label, pointerId: e.pointerId });
+    e.preventDefault();
+  }
+
+  function release(e) {
+    /* 只认占住这个键的那根手指。多指同按 A 与 B 时,
+       抬起 A 不该把 B 也复位 */
+    if (heldBy.get(id) !== e.pointerId) return;
+    heldBy.delete(id);
+    el.classList.remove('pressed');
+    emit('release', { id: id, label: el.dataset.label, pointerId: e.pointerId });
+  }
+
+  el.addEventListener('pointerdown', press);
+  /* 三个事件都要复位:手指划出屏幕只给 pointercancel,
+     浏览器抢走指针给 lostpointercapture */
+  el.addEventListener('pointerup', release);
+  el.addEventListener('pointercancel', release);
+  el.addEventListener('lostpointercapture', release);
+});
+
+/* ============================================================
+   摇杆:模拟量输出 + 死区重映射
+   ============================================================ */
+const DEADZONE = 0.14;
+
+function setupStick(el) {
+  const axis = el.dataset.axis;
+  const knob = el.querySelector('.knob');
+  let activeId = null;
+
+  /* 把鼠标位置换算成 -1..1 的向量,并做死区重映射 */
+  function apply(e) {
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    /* 除以缩放后的半径:stage 被 transform 缩放过,
+       getBoundingClientRect 给的已是屏幕尺寸,直接用它就对 */
+    const radius = r.width / 2 * 0.62;
+
+    let nx = (e.clientX - cx) / radius;
+    let ny = (e.clientY - cy) / radius;
+
+    const mag = Math.min(1, Math.hypot(nx, ny));
+    /* 夹到单位圆内:不夹的话斜着推会超出满量程 */
+    if (mag > 1) { nx /= mag; ny /= mag; }
+
+    /* 死区重映射:死区内直接归零,之外拉伸到满量程 */
+    const out = mag < DEADZONE ? 0 : (mag - DEADZONE) / (1 - DEADZONE);
+
+    /* angle:屏幕坐标 y 向下,转成数学约定(y 向上)后取 atan2 */
+    const angle = Math.atan2(-ny, nx) * 180 / Math.PI;
+
+    /* 摇杆帽跟着走。用 transform 而非 left/top —— 前者走合成层,更顺 */
+    knob.style.transform = 'translate(' + (nx * out * radius) + 'px,' +
+                                            (ny * out * radius) + 'px)';
+
+    emit('stick', { axis: axis, angle: angle, magnitude: out });
+  }
+
+  function reset() {
+    activeId = null;
+    el.classList.remove('dragging');
+    knob.style.transform = 'translate(0,0)';
+    emit('stick', { axis: axis, angle: 0, magnitude: 0 });
+  }
+
+  el.addEventListener('pointerdown', function (e) {
+    activeId = e.pointerId;
+    el.setPointerCapture(e.pointerId);
+    el.classList.add('dragging');   /* 拖动中关掉过渡,否则手感发黏 */
+    apply(e);
+    e.preventDefault();
+  });
+  el.addEventListener('pointermove', function (e) {
+    if (e.pointerId !== activeId) return;
+    apply(e);
+  });
+
+  function end(e) {
+    if (e.pointerId !== activeId) return;
+    reset();
+  }
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('lostpointercapture', end);
+}
+
+document.querySelectorAll('.stick').forEach(setupStick);
+
+/* ============================================================
+   画布等比缩放
+   ============================================================ */
+const stage = document.getElementById('stage');
+function fitStage() {
+  const s = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
+  stage.style.transform = 'translate(-50%,-50%) scale(' + s + ')';
+}
+window.addEventListener('resize', fitStage);
+fitStage();
+
+/* ============================================================
+   控制面板
+   ============================================================ */
+function bindSlider(inputId, outId, varName, fmt) {
+  const input = document.getElementById(inputId);
+  const out = document.getElementById(outId);
+  input.addEventListener('input', function () {
+    const v = fmt ? fmt(input.value) : input.value;
+    document.documentElement.style.setProperty(varName, input.value + (fmt ? '' : 'px'));
+    out.textContent = input.value;
+    /* 摇杆行程随直径变,重算一次免得帽飞出盘外 */
+    if (varName === '--stick') fitStage();
+  });
+}
+bindSlider('sKey',     'vKey',     '--key');
+bindSlider('sGap',     'vGap',     '--gap');
+bindSlider('sEdge',    'vEdge',    '--edge');
+bindSlider('sOpacity', 'vOpacity', '--opacity', true);
+bindSlider('sStick',   'vStick',   '--stick');
+
+function bindToggle(btnId, cls, initial) {
+  const btn = document.getElementById(btnId);
+  let on = initial;
+  btn.classList.toggle('on', on);
+  btn.addEventListener('click', function () {
+    on = !on;
+    btn.classList.toggle('on', on);
+    document.body.classList.toggle(cls, on);
+  });
+  return btn;
+}
+
+bindToggle('bSafe', 'show-safe', false);
+
+/* 肩键显隐:隐藏时整组 display:none,不占位 */
+(function () {
+  const btn = document.getElementById('bShoulder');
+  let on = true;
+  btn.addEventListener('click', function () {
+    on = !on;
+    btn.classList.toggle('on', on);
+    document.querySelectorAll('.shoulder').forEach(function (el) {
+      el.style.display = on ? '' : 'none';
+    });
+  });
+})();
+
+/* 左撇子镜像:交换左右 cluster 与左右 shoulder 的 x 锚点。
+   用 left/right 对称换算,而不是写死坐标 —— 改尺寸后仍然对称 */
+(function () {
+  const btn = document.getElementById('bMirror');
+  let on = false;
+
+  /* 记录每个元素的原始 left,镜像时按 1280 宽度换算 */
+  const movers = [];
+  document.querySelectorAll('#stage > .key, #stage > .stick').forEach(function (el) {
+    const left = parseFloat(el.style.left);
+    const w = el.classList.contains('stick') ? 126
+            : el.classList.contains('shoulder') ? 92
+            : el.classList.contains('center') ? 44 : 56;
+    movers.push({ el: el, left: left, w: w });
+  });
+
+  btn.addEventListener('click', function () {
+    on = !on;
+    btn.classList.toggle('on', on);
+    movers.forEach(function (m) {
+      /* 镜像后的 left = 画布宽 - 原 left - 自身宽 */
+      m.el.style.left = (on ? (1280 - m.left - m.w) : m.left) + 'px';
+    });
+  });
+})();
+
+/* ---- 读数 ---- */
+function paintReadout() {
+  const box = document.getElementById('readout');
+  if (!lastEmit) { box.textContent = '—'; return; }
+  const p = lastEmit.payload;
+  if (lastEmit.type === 'stick') {
+    box.textContent = 'stick ' + p.axis + '\nangle ' + p.angle.toFixed(1) +
+                      '°  mag ' + p.magnitude.toFixed(2);
+  } else {
+    const n = heldBy.size;
+    box.textContent = lastEmit.type + ' ' + p.label +
+                      '\n同时按住 ' + n + ' 个键';
+  }
+}
+</script>
+</body>
+</html>

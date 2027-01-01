@@ -194,11 +194,19 @@ static void loadFonts()
     ImFontGlyphRangesBuilder builder;
     builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
     builder.AddText(kUiCjk);
-    /* 方向键按钮用 ←↑→↓ (U+2190..U+2193)。中文范围表和 kUiCjk 都不含它们,
-       缺字时 ImGui 把字形渲染成 '?' */
+    /* 中文范围表与 kUiCjk 都不含这些符号字形,缺字时 ImGui 一律渲染成 '?'。
+       踩过两次,都是加了按钮才发现字变成问号:
+         · 方向键 ←↑→↓ (U+2190..U+2193)
+         · 系统键 − ⌂ ▣ (U+2212 / U+2302 / U+25A3)
+       新加按钮带符号时,先确认它在 ranges 里 */
     {
         const ImWchar arrows[] = { 0x2190, 0x2193, 0 };
         builder.AddRanges(arrows);
+        /* AddRanges 要成对的 [min, max, 0],而这三个字符各自孤立 ——
+           逐个 AddChar 更直白 */
+        builder.AddChar(0x2212);   /* −  减号 */
+        builder.AddChar(0x2302);   /* ⌂  Home */
+        builder.AddChar(0x25A3);   /* ▣  截图 */
     }
     builder.BuildRanges(&ranges);
 
@@ -1046,142 +1054,408 @@ static bool touchFromMouse(const ImVec2& o, const ImVec2& size, int* x, int* y)
 /* 摇杆方向 -> (lx,ly,rx,ry)。八方向只写满量程,轻推要走下面的模拟量档 */
 struct StickVec { int lx, ly, rx, ry; };
 
-static void drawHoldRow(const char* caption, const KeyBtn* items, int count,
-                        bool* held, float bw, float bh, float gap);
-static void drawStickButtons(float gap);
+static void drawStickRow();
 static void drawScriptRow();
 
+/* ---------------- 手柄 UI ---------------- */
+
+/* 手柄上的一个圆形按钮。用 InvisibleButton 占位 + 自绘外观,不用
+   ImGui::Button —— 后者是方角矩形,摆不出 ABXY 的菱形与方向键的十字 */
+struct PadBtn {
+    const char* label;
+    uint64_t mask;
+    bool held;
+};
+
+/* 摇杆满量程。与设备端 file_server.c 的 STICK_FULL 同值 ——
+   那边写 analog_stick 用的是同一个上限 */
+#define STICK_FULL 32767
+
+/* 三态底色:按住转强调色、悬停微亮、平时最暗 */
+static ImU32 padFill(bool held, bool hovered)
+{
+    return held ? COL_ACCENT
+                : (hovered ? IM_COL32(58, 65, 78, 255) : IM_COL32(40, 45, 55, 255));
+}
+
+/* 画一个圆钮:center 为圆心,r 为半径。held 可写 —— 点一下要就地翻转按住状态。
+   tint 非 0 时用指定色作底色(Switch 的 ABXY 各有键色)。
+   InvisibleButton 必须紧跟在游标定位之后:命中区从游标起算 */
+static void drawRoundKey(ImDrawList* dl, PadBtn& b, ImVec2 center, float r,
+                         ImU32 tint = 0)
+{
+    ImGui::SetCursorScreenPos(ImVec2(center.x - r, center.y - r));
+    ImGui::InvisibleButton(b.label, ImVec2(r * 2, r * 2));
+
+    const bool hovered = ImGui::IsItemHovered();
+    const bool pressed = ImGui::IsItemClicked();
+
+    /* 按住时一律转强调色,盖过键色 —— 「正在按着」比「这是哪个键」更要紧 */
+    const ImU32 base = b.held ? COL_ACCENT
+                              : (tint ? tint
+                                      : (hovered ? IM_COL32(58, 65, 78, 255)
+                                                 : IM_COL32(40, 45, 55, 255)));
+    dl->AddCircleFilled(center, r, base, 24);
+    dl->AddCircle(center, r, IM_COL32(255, 255, 255, b.held ? 90 : 26), 24, 1.0f);
+
+    /* 彩色底上用深色字:白字压在黄底上几乎看不见 */
+    const ImVec2 ts = ImGui::CalcTextSize(b.label);
+    dl->AddText(ImVec2(center.x - ts.x * 0.5f, center.y - ts.y * 0.5f),
+                b.held ? IM_COL32(255, 255, 255, 255)
+                       : (tint ? IM_COL32(20, 23, 29, 255) : COL_TEXT),
+                b.label);
+
+    if (pressed) {
+        /* Shift+点 = 切换按住。不用 IsMouseDown 判松手:那要求鼠标一直按在
+           按钮上,而人手会移开,移开就等于意外松开 */
+        if (ImGui::GetIO().KeyShift) {
+            sendHold(b.mask, !b.held);
+            b.held = !b.held;
+        } else {
+            sendKey(b.mask);
+        }
+    }
+}
+
+/* 画一个胶囊形长条键(肩键 L/R 与扳机 ZL/ZR 用手柄上就是长条形) */
+static void drawBarKey(ImDrawList* dl, PadBtn& b, ImVec2 center, ImVec2 size)
+{
+    const ImVec2 tl(center.x - size.x * 0.5f, center.y - size.y * 0.5f);
+    const ImVec2 br(center.x + size.x * 0.5f, center.y + size.y * 0.5f);
+    ImGui::SetCursorScreenPos(tl);
+    ImGui::InvisibleButton(b.label, size);
+
+    const bool hovered = ImGui::IsItemHovered();
+    const bool pressed = ImGui::IsItemClicked();
+
+    const float rad = size.y * 0.5f;
+    dl->AddRectFilled(tl, br, padFill(b.held, hovered), rad);
+    dl->AddRect(tl, br, IM_COL32(255, 255, 255, b.held ? 90 : 26), rad, 0, 1.0f);
+
+    const ImVec2 ts = ImGui::CalcTextSize(b.label);
+    dl->AddText(ImVec2(center.x - ts.x * 0.5f, center.y - ts.y * 0.5f),
+                b.held ? IM_COL32(255, 255, 255, 255) : COL_TEXT, b.label);
+
+    if (pressed) {
+        if (ImGui::GetIO().KeyShift) {
+            sendHold(b.mask, !b.held);
+            b.held = !b.held;
+        } else {
+            sendKey(b.mask);
+        }
+    }
+}
+
+/* 摇杆:外圈 + 中心轴 + 可拖动的实心点。
+   拖动时把鼠标位置反算成 -1..1 的模拟量喂给 stick —— 这才是「摇杆」该有的
+   交互:推多少走多少,而不是八个方向各一个按钮。
+   items 是四个方向键(摇杆按下 StickL/StickR 也算键),这里只取标签画中心字 */
+static void drawStickPad(ImDrawList* dl, const char* caption, PadBtn* items,
+                         ImVec2 center, float r, bool right)
+{
+    dl->AddText(ImVec2(center.x - r, center.y - r - 17), COL_TEXT_FAINT, caption);
+
+    /* 盘体:比卡片更深一档,让摇杆在视觉上沉下去 */
+    dl->AddCircleFilled(center, r, IM_COL32(15, 17, 22, 255), 32);
+    dl->AddCircle(center, r, IM_COL32(255, 255, 255, 22), 32, 1.0f);
+    /* 中心轴与十字准线:给出「归中在哪」的参照,拖动时才知道推到了哪 */
+    dl->AddLine(ImVec2(center.x - r * 0.7f, center.y),
+                ImVec2(center.x + r * 0.7f, center.y), IM_COL32(255, 255, 255, 16), 1.0f);
+    dl->AddLine(ImVec2(center.x, center.y - r * 0.7f),
+                ImVec2(center.x, center.y + r * 0.7f), IM_COL32(255, 255, 255, 16), 1.0f);
+
+    /* InvisibleButton 覆盖整个圆盘,命中区即拖动判定范围 */
+    ImGui::SetCursorScreenPos(ImVec2(center.x - r, center.y - r));
+    ImGui::InvisibleButton(caption, ImVec2(r * 2, r * 2));
+
+    /* 偏移量跨帧保持。按住中才跟随鼠标;松手立即归零 */
+    static float knob[2][2] = { { 0, 0 }, { 0, 0 } };
+    const int slot = right ? 1 : 0;
+
+    if (ImGui::IsItemActive()) {
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        /* 行程取 r 的 62%:实心点半径 11,推到边时点不会露出盘外 */
+        float nx = (mouse.x - center.x) / (r * 0.62f);
+        float ny = (mouse.y - center.y) / (r * 0.62f);
+        /* 夹到单位圆内:不夹的话斜着推会超出满量程,应用收到的值超过 1.0 */
+        const float len = sqrtf(nx * nx + ny * ny);
+        if (len > 1.0f) { nx /= len; ny /= len; }
+        knob[slot][0] = nx;
+        /* y 取负:Switch 原始约定向下为正,而鼠标与画布都是向下为正 */
+        knob[slot][1] = -ny;
+    } else if (knob[slot][0] != 0.0f || knob[slot][1] != 0.0f) {
+        knob[slot][0] = knob[slot][1] = 0.0f;
+    }
+
+    /* 摇杆帽:设计稿里它是凸起的立体件,不是一个扁平的点。
+       画三层 —— 底部投影(偏下、更暗)造出悬空感,帽体本身,顶部高光造出弧面。
+       少任何一层都会看着像贴在盘上的圆点。
+
+       尺寸一律按 r 的比例算:盘会随窗口缩,写死 14px 的帽在窄窗口下会比盘
+       还大,直接露到盘外 */
+    const ImVec2 cap(center.x + knob[slot][0] * r * 0.62f,
+                     center.y - knob[slot][1] * r * 0.62f);
+    const float capR = r * 0.37f;
+    dl->AddCircleFilled(ImVec2(cap.x, cap.y + capR * 0.21f), capR * 1.11f,
+                        IM_COL32(0, 0, 0, 70), 24);
+    dl->AddCircleFilled(cap, capR, IM_COL32(38, 45, 57, 255), 24);
+    dl->AddCircleFilled(ImVec2(cap.x, cap.y - capR * 0.14f), capR * 0.71f,
+                        IM_COL32(66, 78, 96, 255), 24);
+    dl->AddCircleFilled(ImVec2(cap.x - capR * 0.21f, cap.y - capR * 0.36f),
+                        capR * 0.29f, IM_COL32(255, 255, 255, 54), 16);
+
+    /* 方向名画在盘外四角,不压在盘上 —— 早先画在 r-13 处,摇杆帽一推到边
+       就把字盖住了,而它俩是同一个圆盘上仅有的两层文字 */
+    static const ImVec2 kEdge[4] = {
+        ImVec2(0, -1), ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, 1)
+    };
+    for (int i = 0; i < 4; i++) {
+        const ImVec2 ts = ImGui::CalcTextSize(items[i].label);
+        /* 贴着盘缘外侧:上下沿 y 偏出 r+3,左右沿 x 偏出 r+3 */
+        dl->AddText(ImVec2(center.x + kEdge[i].x * (r + 3) - ts.x * 0.5f,
+                           center.y + kEdge[i].y * (r + 3) - ts.y * 0.5f),
+                    COL_TEXT_FAINT, items[i].label);
+    }
+
+    /* 映射到 stick 命令:左摇杆写 LX/LY,右摇杆写 RX/RY。
+       只在值真的变了才发 —— sendStick 是阻塞的且内部要睡一拍,
+       每帧都发会把文件通道灌满,拖动会一顿一顿的 */
+    const int v = (int)(0.5f + knob[slot][0] * STICK_FULL);
+    const int u = (int)(0.5f + knob[slot][1] * STICK_FULL);
+    static int lastSent[2][2] = { { 0, 0 }, { 0, 0 } };
+    if (v != lastSent[slot][0] || u != lastSent[slot][1]) {
+        lastSent[slot][0] = v;
+        lastSent[slot][1] = u;
+        if (right) sendStick(0, 0, v, u);
+        else       sendStick(v, u, 0, 0);
+    }
+}
+
+/* 摆一簇圆形按钮。anchor 为簇的锚点(标题左上角),layout 决定各钮的相对位置。
+   返回该簇占用到哪儿(y 坐标),外层据此把下一簇摆到它下面 */
+/* 手柄 UI 的高度。
+   早先是定值 300:高度稳定,但窗口一大手柄就显小 —— 设计稿按 1280x720 画,
+   300/720 恒为 0.42,整套控件缩到 42% 没法用。
+   现按窗口可用高度的比例给,并夹在 [280, 460]:
+     · 下限 280 是摇杆盘 + 十字键 + 系统键三排的实际所需,再矮就裁掉摇杆
+     · 上限 460 免得手柄吃掉画面太多
+   画面吃掉其余全部高度 */
+static float padAreaHeight(float availY)
+{
+    const float h = availY * 0.42f;
+    return h < 280.0f ? 280.0f : (h > 460.0f ? 460.0f : h);
+}
+
+/* 四向簇的偏移表:上、左、右、下。ABXY 菱形与方向键十字共用 */
+static const ImVec2 kQuadOff[4] = {
+    ImVec2(0, -1), ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, 1)
+};
+
+/* 画整个手柄。o 为卡片左上角,sz 为卡片尺寸 —— 所有摆位相对它算,
+   不写死屏幕绝对值,否则 child 一滚动/偏移就全错位 */
+static void drawGamepad(ImDrawList* dl, ImVec2 o, ImVec2 sz)
+{
+    /* 手柄本体:中间收窄、两侧圆润凸起的机身轮廓 —— 跟设计稿一致。
+       这个 ImGui 版本没有 PathBezierCurveTo,故自己按三次贝塞尔采样成折线,
+       再 PathFillConvex 填充。16 段足够让弧看起来是弧 */
+    const float cx = o.x + sz.x * 0.5f;   /* 手柄中轴 */
+
+    const float bodyTop = o.y + 6;
+    const float bodyBot = o.y + sz.y - 6;
+    /* 中段收窄量:机身腰部比端部窄多少。取 34px,太大就成沙漏了 */
+    const float waist = 34.0f;
+
+    /* 往当前路径追加一段三次贝塞尔(p0 -> p3,经 c1/c2 两个控制点)。
+       起点取路径的当前末点 —— _Path 是 ImVector,不是 ImVec2 */
+    auto bezier = [&](ImVec2 c1, ImVec2 c2, ImVec2 p3) {
+        if (dl->_Path.Size == 0) return;
+        const ImVec2 p0 = dl->_Path.Data[dl->_Path.Size - 1];
+        for (int s = 1; s <= 16; s++) {
+            const float t = s / 16.0f, u = 1.0f - t;
+            const ImVec2 pt(
+                u * u * u * p0.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * p3.x,
+                u * u * u * p0.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * p3.y);
+            dl->PathLineTo(pt);
+        }
+    };
+
+    dl->PathClear();
+    dl->PathLineTo(ImVec2(o.x + 26, bodyTop));
+    /* 上缘:左上 -> 中段下沉 -> 右上 */
+    bezier(ImVec2(cx - sz.x * 0.18f, bodyTop + waist),
+           ImVec2(cx + sz.x * 0.06f, bodyTop + waist * 0.5f),
+           ImVec2(cx + sz.x * 0.18f, bodyTop + waist * 0.3f));
+    bezier(ImVec2(cx + sz.x * 0.30f, bodyTop + waist * 0.1f),
+           ImVec2(o.x + sz.x - 90,   bodyTop),
+           ImVec2(o.x + sz.x - 26,   bodyTop));
+    /* 右端:绕过右摇杆的大圆弧 */
+    bezier(ImVec2(o.x + sz.x + 10, bodyTop + sz.y * 0.32f),
+           ImVec2(o.x + sz.x + 10, bodyBot - sz.y * 0.32f),
+           ImVec2(o.x + sz.x - 26, bodyBot));
+    /* 下缘:镜像回左侧 */
+    bezier(ImVec2(cx + sz.x * 0.30f, bodyBot - waist * 0.1f),
+           ImVec2(cx + sz.x * 0.06f, bodyBot - waist * 0.5f),
+           ImVec2(cx - sz.x * 0.18f, bodyBot - waist * 0.3f));
+    bezier(ImVec2(cx - sz.x * 0.18f, bodyBot - waist),
+           ImVec2(o.x + 90, bodyBot - waist * 0.2f),
+           ImVec2(o.x + 26, bodyBot));
+    /* 左端闭合 */
+    bezier(ImVec2(o.x - 10, bodyBot - sz.y * 0.32f),
+           ImVec2(o.x - 10, bodyTop + sz.y * 0.32f),
+           ImVec2(o.x + 26, bodyTop));
+
+    dl->PathFillConvex(IM_COL32(20, 23, 29, 255));
+    dl->PathStroke(IM_COL32(255, 255, 255, 18), false, 1.0f);
+
+    /* ---- 布局表 ----
+       控件的键位与左右关系取自设计稿的 zones(画布 1280x720 绝对像素),
+       横向按 sx 映射;纵向不映射,改为按控件实际尺寸堆叠(见 rowSysY)。
+
+       三条弯路,都是先写错才搞明白的:
+
+       1. 只缩坐标、尺寸写死 -> 窗口一窄控件就重叠。
+       2. 取 s = min(sx, sy) 统一缩 -> 高度固定 300 时 sy 恒为 0.42,
+          整套缩到 42%,小得没法用。
+       3. 把窗口开到 1440x900 也没用 —— 诊断打出「pad 1180x300」,
+          纵向从来就没够过:stickL(466) 与 dpad(621) 之间只剩 65px,
+          而摇杆盘直径就有 126。加宽治不了它。 */
+    const float sx = sz.x / 1280.0f;
+    auto px = [&](float specX) { return o.x + specX * sx; };
+
+    /* ---- 纵向布局:从卡片底部往上堆,不映射设计稿的 720 ----
+       早先 py(specY) = o.y + specY * (sz.y/720),而 keysH 实测只有 300,
+       sy 恒为 0.42 —— stickL(466) 与 dpad(621) 之间只剩 65px,而摇杆盘
+       直径就有 126,必然叠。改窗口宽度治不了它:纵向从来就没够过。
+       故纵向改用「按控件实际尺寸累加」:每排的高度就是它自己的尺寸加间距,
+       与卡片高度无关。窗口再矮也只是排与排更挤,不会叠在同一个点上 */
+    const float barH = 32.0f;      /* 肩键条高 */
+    const float barW = 88.0f;      /* 肩键条宽 */
+    const float stickR = 46.0f;    /* 摇杆盘半径 */
+    const float faceR  = 19.0f;    /* ABXY 圆钮半径 */
+    const float dpadArm = 24.0f;   /* 十字键臂长(中心到方向钮) */
+    const float sysR   = 15.0f;    /* 系统键半径 */
+
+    /* 三排的 y:系统键贴底,中排在其上,肩键在最上。
+       间距取「上一个控件的半径 + 下一个的半径 + 8px 余量」,保证不叠 */
+    const float rowSysY = o.y + sz.y - 10 - sysR;
+    const float rowMidY = rowSysY - sysR - 12 - stickR;
+    const float rowBarY = o.y + 10 + barH * 0.5f;
+
+    /* ---- 肩键:ZL/L 靠左、R/ZR 靠右 ----
+       与真手柄一致(每侧两个,不是四个连排)。横向仍按 sx 映射 */
+    static PadBtn kZL = { "ZL", SWLINK_KEY_ZL, false };
+    static PadBtn kL  = { "L",  SWLINK_KEY_L,  false };
+    static PadBtn kR  = { "R",  SWLINK_KEY_R,  false };
+    static PadBtn kZR = { "ZR", SWLINK_KEY_ZR, false };
+
+    drawBarKey(dl, kZL, ImVec2(px(26)   + barW * 0.5f, rowBarY), ImVec2(barW, barH));
+    drawBarKey(dl, kL,  ImVec2(px(124)  + barW * 0.5f, rowBarY), ImVec2(barW, barH));
+    drawBarKey(dl, kR,  ImVec2(px(1064) + barW * 0.5f, rowBarY), ImVec2(barW, barH));
+    drawBarKey(dl, kZR, ImVec2(px(1162) + barW * 0.5f, rowBarY), ImVec2(barW, barH));
+
+    static PadBtn kStickL[4] = {
+        { "↑", SWLINK_KEY_STICK_L_UP,    false }, { "←", SWLINK_KEY_STICK_L_LEFT,  false },
+        { "→", SWLINK_KEY_STICK_L_RIGHT, false }, { "↓", SWLINK_KEY_STICK_L_DOWN,  false } };
+    static PadBtn kDpad[4] = {
+        { "↑", SWLINK_KEY_DPAD_UP,    false }, { "←", SWLINK_KEY_DPAD_LEFT,  false },
+        { "→", SWLINK_KEY_DPAD_RIGHT, false }, { "↓", SWLINK_KEY_DPAD_DOWN,  false } };
+    static PadBtn kFaces[4] = {
+        { "Y", SWLINK_KEY_Y, false }, { "X", SWLINK_KEY_X, false },
+        { "B", SWLINK_KEY_B, false }, { "A", SWLINK_KEY_A, false } };
+    static PadBtn kStickR[4] = {
+        { "↑", SWLINK_KEY_STICK_R_UP,    false }, { "←", SWLINK_KEY_STICK_R_LEFT,  false },
+        { "→", SWLINK_KEY_STICK_R_RIGHT, false }, { "↓", SWLINK_KEY_STICK_R_DOWN,  false } };
+
+    /* ---- 左簇:摇杆在上、十字键在下 ----
+       摇杆画在 rowMidY 偏左;十字键挪到它的右下方,靠 x 错开而非 y 堆叠 ——
+       纵向只有 300,两排摇杆 + 十字键塞不进同一列 */
+    drawStickPad(dl, "左摇杆", kStickL, ImVec2(px(99), rowMidY), stickR, false);
+
+    /* 十字键:底座 + 四个方向键。HUB 不响应点击,故只画底座不画钮 */
+    const ImVec2 dpadC(px(250), rowMidY);
+    dl->AddRectFilled(ImVec2(dpadC.x - dpadArm, dpadC.y - dpadArm * 1.55f),
+                      ImVec2(dpadC.x + dpadArm, dpadC.y + dpadArm * 1.55f),
+                      IM_COL32(32, 37, 46, 255), 12.0f);
+    dl->AddRectFilled(ImVec2(dpadC.x - dpadArm * 1.55f, dpadC.y - dpadArm),
+                      ImVec2(dpadC.x + dpadArm * 1.55f, dpadC.y + dpadArm),
+                      IM_COL32(32, 37, 46, 255), 12.0f);
+    for (int i = 0; i < 4; i++)
+        drawRoundKey(dl, kDpad[i],
+                     ImVec2(dpadC.x + kQuadOff[i].x * dpadArm,
+                            dpadC.y + kQuadOff[i].y * dpadArm), faceR);
+
+    /* ---- 右簇:ABXY 菱形 ----
+       Y上/X左/B下/A右,与 Switch 物理布局一致。
+       右摇杆放在 ABXY 下方偏右,与左摇杆同高 */
+    static const ImU32 kFaceColor[4] = {
+        IM_COL32(245, 197,  66, 255),   /* Y 黄 */
+        IM_COL32( 74, 144, 226, 255),   /* X 蓝 */
+        IM_COL32(235,  87,  87, 255),   /* B 红 */
+        IM_COL32( 80, 200, 120, 255),   /* A 绿 */
+    };
+    const ImVec2 faceC(px(940), rowMidY);
+    for (int i = 0; i < 4; i++)
+        drawRoundKey(dl, kFaces[i],
+                     ImVec2(faceC.x + kQuadOff[i].x * 30.0f,
+                            faceC.y + kQuadOff[i].y * 30.0f), faceR, kFaceColor[i]);
+
+    drawStickPad(dl, "右摇杆", kStickR, ImVec2(px(1130), rowMidY), stickR, true);
+
+    /* ---- 系统键:− ⌂ ▣ + 居中横排 ----
+       图标一律自绘几何图形,不用文字字形。−/⌂/▣ 这三个符号 PingFang 里
+       没有,AddChar 只是让 ImGui 去请求,请求不到照样渲染成 '?'。
+       加进字形范围表也没救回来 —— 字体本身就不含这些码位。
+       画图形比赌字体覆盖可靠,也与真手柄上的符号一致 */
+    static PadBtn kSystem[4] = {
+        { "", SWLINK_KEY_MINUS,   false },
+        { "", SWLINK_KEY_HOME,    false },
+        { "", SWLINK_KEY_CAPTURE, false },
+        { "+", SWLINK_KEY_PLUS,   false } };
+    /* 每个键的图标画法:0=横线 1=房子 2=方框 3=加号 */
+    static const int kSysIcon[4] = { 0, 1, 2, 3 };
+    for (int i = 0; i < 4; i++) {
+        const ImVec2 c(cx - 66 + i * 44, rowSysY);
+        const bool hovered = ImGui::IsItemHovered();
+        drawRoundKey(dl, kSystem[i], c, sysR);
+
+        /* 图标画在钮中心。尺寸取半径的一半多些,保证在圆内看得清 */
+        const ImU32 ic = kSystem[i].held ? IM_COL32(255, 255, 255, 255)
+                                         : (hovered ? COL_TEXT : COL_TEXT_DIM);
+        const float a = sysR * 0.46f;
+        switch (kSysIcon[i]) {
+        case 0:   /* − */
+            dl->AddLine(ImVec2(c.x - a, c.y), ImVec2(c.x + a, c.y), ic, 2.0f);
+            break;
+        case 1: { /* ⌂ 房子:三角屋顶 + 方身 */
+            const ImVec2 roofT(c.x, c.y - a);
+            dl->AddLine(roofT, ImVec2(c.x - a, c.y + a * 0.15f), ic, 1.6f);
+            dl->AddLine(roofT, ImVec2(c.x + a, c.y + a * 0.15f), ic, 1.6f);
+            dl->AddRect(ImVec2(c.x - a * 0.62f, c.y + a * 0.15f),
+                        ImVec2(c.x + a * 0.62f, c.y + a), ic, 0, 0, 1.6f);
+            break;
+        }
+        case 2:   /* ▣ 方框:外框 + 内点 */
+            dl->AddRect(ImVec2(c.x - a, c.y - a), ImVec2(c.x + a, c.y + a), ic, 2.0f, 0, 1.6f);
+            dl->AddCircleFilled(c, sysR * 0.17f, ic, 12);
+            break;
+        default:  /* + */
+            dl->AddLine(ImVec2(c.x - a, c.y), ImVec2(c.x + a, c.y), ic, 2.0f);
+            dl->AddLine(ImVec2(c.x, c.y - a), ImVec2(c.x, c.y + a), ic, 2.0f);
+            break;
+        }
+    }
+
+    /* 撑出实际占位,免得后续内容压在自绘控件上 */
+    ImGui::Dummy(sz);
+}
+
+/* 脚本输入区紧跟手柄下方。摇杆幅度那一行删掉了 —— 轻推/半推/组合 10 个
+   按钮已被可拖圆盘取代:连续量比三档按钮表达得更准,还少占一行 */
 static void drawKeyButtons()
 {
-    struct Row { const char* caption; const KeyBtn* items; int count; };
-
-    static const KeyBtn kFaces[]  = { {"A", SWLINK_KEY_A}, {"B", SWLINK_KEY_B},
-                                      {"X", SWLINK_KEY_X}, {"Y", SWLINK_KEY_Y} };
-    static const KeyBtn kDpad[]   = { {"←", SWLINK_KEY_DPAD_LEFT}, {"↑", SWLINK_KEY_DPAD_UP},
-                                      {"→", SWLINK_KEY_DPAD_RIGHT}, {"↓", SWLINK_KEY_DPAD_DOWN} };
-    static const KeyBtn kShoulder[] = { {"L", SWLINK_KEY_L}, {"R", SWLINK_KEY_R},
-                                        {"ZL", SWLINK_KEY_ZL}, {"ZR", SWLINK_KEY_ZR} };
-    static const KeyBtn kStickL[] = { {"左←", SWLINK_KEY_STICK_L_LEFT},
-                                      {"左↑", SWLINK_KEY_STICK_L_UP},
-                                      {"左→", SWLINK_KEY_STICK_L_RIGHT},
-                                      {"左↓", SWLINK_KEY_STICK_L_DOWN} };
-    static const KeyBtn kStickR[] = { {"右←", SWLINK_KEY_STICK_R_LEFT},
-                                      {"右↑", SWLINK_KEY_STICK_R_UP},
-                                      {"右→", SWLINK_KEY_STICK_R_RIGHT},
-                                      {"右↓", SWLINK_KEY_STICK_R_DOWN} };
-    static const KeyBtn kSystem[] = { {"+", SWLINK_KEY_PLUS}, {"-", SWLINK_KEY_MINUS},
-                                      {"Home", SWLINK_KEY_HOME}, {"截图", SWLINK_KEY_CAPTURE} };
-
-    const Row rows[] = {
-        {"动作键",   kFaces,    4},
-        {"方向键",   kDpad,     4},
-        {"肩键扳机", kShoulder, 4},
-        {"左摇杆",   kStickL,   4},
-        {"右摇杆",   kStickR,   4},
-        {"开始/选择", kSystem,  4},
-    };
-
-    /* 长按组的按住状态,跨帧保持 */
-    static bool heldFaces[4], heldDpad[4], heldShoulder[4], heldStickL[4], heldStickR[4];
-
-    const float bw = 62.0f, bh = 30.0f, gap = 6.0f;
-
-    for (const Row& row : rows) {
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 2);
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(COL_TEXT_FAINT), "%s", row.caption);
-        ImGui::SameLine(0, 12);
-        for (int i = 0; i < row.count; i++) {
-            if (i > 0) ImGui::SameLine(0, gap);
-            if (ImGui::Button(row.items[i].label, ImVec2(bw, bh)))
-                sendKey(row.items[i].mask);
-        }
-    }
-
-    ImGui::Spacing();
-    drawHoldRow("动作键",   kFaces,    4, heldFaces,    bw, bh, gap);
-    drawHoldRow("方向键",   kDpad,     4, heldDpad,     bw, bh, gap);
-    drawHoldRow("肩键扳机", kShoulder, 4, heldShoulder, bw, bh, gap);
-    drawHoldRow("左摇杆",   kStickL,   4, heldStickL,   bw, bh, gap);
-    drawHoldRow("右摇杆",   kStickR,   4, heldStickR,   bw, bh, gap);
-    drawStickButtons(gap);
+    drawGamepad(ImGui::GetWindowDrawList(),
+                ImGui::GetCursorScreenPos(), ImGui::GetContentRegionAvail());
     drawScriptRow();
-}
-
-/* 长按组:鼠标按下去就 keyDown,松开就 keyUp。
-   用 ImGui::ButtonBehavior 而非 Button —— Button 只在抬起瞬间返回 true,
-   拿不到「按住中」这个状态,而打游戏要的正是持续持有。
-   每个按钮的按住状态跨帧保持,所以松手前一直在 keyDown 之后 */
-static void drawHoldRow(const char* caption, const KeyBtn* items, int count,
-                        bool* held, float bw, float bh, float gap)
-{
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 2);
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(COL_TEXT_FAINT), "长按 %s", caption);
-    ImGui::SameLine(0, 12);
-
-    for (int i = 0; i < count; i++) {
-        if (i > 0) ImGui::SameLine(0, gap);
-
-        /* 按住中的标签加前缀,肉眼能看出哪些键正被持有 */
-        char label[24];
-        snprintf(label, sizeof(label), "%s%s", held[i] ? "●" : "", items[i].label);
-
-        const bool clicked = ImGui::Button(label, ImVec2(bw, bh));
-        if (clicked && !held[i]) {
-            /* 点下 -> 按住。之后一直持有,直到再点一下松手。
-               不用 IsMouseDown 判松手:那要求鼠标一直按在按钮上,
-               而人手会移开,移开就等于意外松开 */
-            sendHold(items[i].mask, true);
-            held[i] = true;
-        } else if (clicked && held[i]) {
-            sendHold(items[i].mask, false);
-            held[i] = false;
-        }
-    }
-}
-
-/* 摇杆模拟量组。八方向键只会写满量程,等于永远在冲刺 ——
-   马里奥这类靠摇杆幅度控速的游戏走不了细步,故另给轻推/半推两档 */
-static void drawStickButtons(float gap)
-{
-    struct Item { const char* label; StickVec v; };
-
-    /* 满量程 32767,轻推约 1/3,半推约 2/3 */
-    static const Item kL[] = {
-        { "轻←", { -11000, 0, 0, 0 } },
-        { "轻→", {  11000, 0, 0, 0 } },
-        { "轻↑", { 0, 11000, 0, 0 } },
-        { "轻↓", { 0, -11000, 0, 0 } },
-    };
-    static const Item kH[] = {
-        { "半←", { -22000, 0, 0, 0 } },
-        { "半→", {  22000, 0, 0, 0 } },
-        { "半↑", { 0, 22000, 0, 0 } },
-        { "半↓", { 0, -22000, 0, 0 } },
-    };
-    /* 双摇杆组合:左推右推,测的是两个摇杆同时写 */
-    static const Item kBoth[] = {
-        { "L轻→R推", { 11000, 0, 0, 32767 } },
-        { "归零",    { 0, 0, 0, 0 } },
-    };
-
-    const float bw = 62.0f, bh = 30.0f;
-    const struct { const char* caption; const Item* items; int count; } groups[] = {
-        { "轻推", kL,   4 },
-        { "半推", kH,   4 },
-        { "组合", kBoth, 2 },
-    };
-
-    for (const auto& g : groups) {
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 2);
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(COL_TEXT_FAINT), "%s", g.caption);
-        ImGui::SameLine(0, 12);
-        for (int i = 0; i < g.count; i++) {
-            if (i > 0) ImGui::SameLine(0, gap);
-            if (ImGui::Button(g.items[i].label, ImVec2(bw, bh)))
-                sendStick(g.items[i].v.lx, g.items[i].v.ly,
-                          g.items[i].v.rx, g.items[i].v.ry);
-        }
-    }
 }
 
 /* 脚本输入区:手打一条脚本,点「执行」跑一遍。
@@ -1366,11 +1640,9 @@ static void drawStreamPage(SDL_Renderer* renderer)
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float errH = err.empty() ? 0.0f : 34.0f;
 
-    /* 按键区:画面下方一条,串流时可直接点。
-       九组按钮(脉冲 6 组 + 长按 5 组 + 摇杆 3 组)外加一行脚本输入,
-       各按 34px 行高预留(30px 按钮 + 4px 间距),
-       窗口太窄时 child 会出纵向滚动 */
-    const float keysH = g_connected ? (14 * 34.0f + 36.0f) : 0.0f;
+    /* 按键区:画面下方一条完整手柄。高度按窗口比例算,不写死 ——
+       定值 300 时 sy 恒为 0.42,控件缩到 42% 没法用 */
+    const float keysH = g_connected ? padAreaHeight(avail.y) : 0.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::BeginChild("##video", ImVec2(0, avail.y - errH - keysH), true,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -1453,11 +1725,19 @@ static void drawStreamPage(SDL_Renderer* renderer)
     ImGui::EndChild();
     ImGui::PopStyleVar();
 
-    /* 按键区:六组按钮,点了就发一次注入 */
+    /* 按键区:手柄样式的按钮与可拖摇杆。
+       给 10px 留白,让手柄卡片与画面之间有条缝 —— 贴着画会让两块糊成一片 */
     if (g_connected) {
         ImGui::Spacing();
-        ImGui::BeginChild("##keys", ImVec2(0, keysH - 8.0f), true,
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6);
+        ImGui::BeginChild("##keys", ImVec2(0, keysH), true,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        /* 诊断:内容区的真实尺寸。布局是按 1280x720 设计的,遮挡到底是
+           宽度不够还是高度不够,看这两个数就知道 —— 猜了三轮都没猜中 */
+        const ImVec2 box = ImGui::GetContentRegionAvail();
+        ImGui::Text("pad %dx%d  (需 >=1280x720)  win %dx%d",
+                    (int)box.x, (int)box.y,
+                    (int)ImGui::GetIO().DisplaySize.x, (int)ImGui::GetIO().DisplaySize.y);
         drawKeyButtons();
         ImGui::EndChild();
     }
@@ -2534,8 +2814,11 @@ int main(int, char**)
         return 1;
     }
 
+    /* 1440x900:内容区要放得下 1280 宽的手柄布局再加一条串流画面。
+       1320x860 时内容区横向只有 1090,sx = 0.85,控件按 0.85 间距摆而尺寸
+       不低于 85% —— 两者一挤就重叠。宽度给足才不用缩 */
     SDL_Window* window = SDL_CreateWindow("SwLink",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1320, 860,
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1440, 900,
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Renderer* renderer = SDL_CreateRenderer(window, -1,
         SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
