@@ -7,7 +7,9 @@ description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlin
 
 `swlink-cli` 与 SwLink.app 共用同一套字节协议，默认通过 USB 读写 Switch 的 SD 卡，也可以加 `--host <IP>` 走局域网文件通道（TCP 12347），无需进入 hbmenu。
 
-除了文件传输，1.5.0 起还能**注入按键**与**启动 NRO**，1.6.0 起支持**坐标点击**，1.7.0 修复了**摇杆方向与 Home/截图撞位**。按键注入与坐标点击是 Switch 应用自动化测试的基础。
+除了文件传输，1.5.0 起还能**注入按键**与**启动 NRO**，1.6.0 起支持**坐标点击**，
+1.7.0 修复了**摇杆方向与 Home/截图撞位**，1.8.0 补齐**长按、组合键、分步、摇杆模拟量
+与脚本**，并新增 **`who` 诊断**。按键注入与坐标点击是 Switch 应用自动化测试的基础。
 
 配套资源（与本文件同目录；仓库内位于 `skills/swlink-cli/`）：
 
@@ -85,9 +87,56 @@ cd switch && make                # 产物: switch/swlink.nsp
 
 | 命令 | 说明 |
 |---|---|
-| `key <按键>[,<按键>…]` | 注入按键到前台应用，逗号可组合（如 `key down,a`） |
+| `key <按键>[,<按键>…]` | 注入按键到前台应用。加号 = 同时按（`key l+r`），逗号 = 分步按（`key down,a`） |
+| `keydown <按键>` / `keyup <按键>` | 持续按住 / 释放。打游戏要移动或开火时用，`key` 的脉冲放不住 |
+| `stick <lx> <ly> [rx] [ry]` | 摇杆模拟量，各分量 `-32767..32767`。八方向名写死满量程，**轻推慢走要走这个** |
+| `act <按键脚本>` | 按顺序走一遍脚本就退出（不循环） |
+| `auto <按键脚本>` | 循环下发脚本，直到 `--for <秒>` 或 Ctrl-C |
 | `touch <x> <y>` | 注入坐标点击（默认屏幕物理像素；`--norm` 当 0-1 归一化值；`--save <路径>` 点击后拉回截图） |
+| `who` | 枚举系统认到的手柄：每个的 `buttons`、两个摇杆、`deviceType` 与 `interfaceType` |
 | `launch <本地.nro> [参数]` | 推送 NRO 并请求设备加载。**实测 `envSetNextLoad` 返回 `0x1159`**，推送有效但启动仍需进 hbmenu —— 详见 `references/automation.md` |
+
+以上**只走文件通道，不开串流** —— 按键与画面完全解耦，可以在画面没连的时候注入。
+
+### 按键脚本语法
+
+`act` 与 `auto` 共用一套语法，逗号分隔：
+
+| 写法 | 含义 |
+|---|---|
+| `<键>` | 脉冲按一下（设备端 250ms 自动放） |
+| `hold:<键>` | 持续按住 |
+| `rel:<键>` | 释放 |
+| `wait:<毫秒>` | 纯等待 |
+| `stick:lx×ly` | 摇杆模拟量。分量用 `x` 分隔——逗号已是脚本项分隔符 |
+
+`hold:stick:` 可以叠加，同时表达「持续按住」与「推摇杆」：
+
+```sh
+$CLI act "hold:stick:16000x0, a, wait:400"    # 轻推右走 + 确认
+$CLI auto "hold:stickl-right, wait:800" --for 10
+```
+
+CLI 与 App 共用同一份解析（`mac/src/script.cpp`），语法不会分叉。
+
+### who：注入成功但应用没反应时先查它
+
+```sh
+$CLI who
+系统认到 3 个手柄:
+  [0] buttons=0x0 L(0,0) R(0,0) deviceType=2 iface=2   # JoyLeft2 + Rail  = 真手柄
+  [1] buttons=0x0 L(0,0) R(0,0) deviceType=1 iface=2   # JoyRight1 + Rail = 真手柄
+  [2] buttons=0x400000 L(32767,0) deviceType=3 iface=1 # FullKey3 + Bluetooth = 虚拟手柄
+```
+
+`deviceType` 是 `HidDeviceType`，`iface` 是 `HidNpadInterfaceType`
+（1=Bluetooth 2=Rail 3=USB）。**只有 `Rail` 才与现有手柄合并**，其余都是独立手柄，
+会独占一个玩家位——这就是「CLI 报成功、前台应用毫无反应」的常见成因。
+
+实现上有两条弯路记在 `handleWho` 的注释里：`hidGetNpadStyleSet` 恒返回 0
+（sysmodule 是 `AppletType_None`，没有 applet 会话），
+`hiddbgGetAbstractedPadHandles` 返 `0x4b59`（头文件标 5.0.0-8.1.0，当前固件已不实现）。
+最终用 `hiddbgDumpHdlsStates`（7.0.0+，回传含虚拟手柄在内的全部状态）。
 
 ### 按键名
 
@@ -144,8 +193,9 @@ y 轴符号取自 Switch 原始约定：**向下为正**。borealis 自己会取
    Left/Right` 映射为 `None`，只认 `Any*` 系列（含摇杆伪键）。导航要用
    `stickl-*`。见 `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp`
    的 `SWITCH_BUTTONS_HALF_MAPPING`。
-2. **摇杆是最满偏的一拍。** `key` 是「置位 → 250ms → 清位」的脉冲，不提供中间量
-   （如半推）或持续推住的接口。
+2. **`key` 是满量程的一拍。** 它是「置位 → 250ms → 清位」的脉冲。要中间量（半推、
+   轻推慢走）用 `stick <lx> <ly>`；要持续按住用 `keydown` / `keyup`。
+   八方向名（`stickl-right` 等）一律写满量程，**没有轻推语义**。
 
 ### 截图
 
@@ -233,6 +283,25 @@ $CLI ls /emuMMC/SD00/Nintendo/Album/2026/12/31
 # 组合写法(一次注入多个位)
 $CLI key stickl-left,a
 
+# 分步:先下移再确认(两次下发,不是同时按)
+$CLI key down,a
+
+# 持续按住:打游戏移动/开火需要
+$CLI keydown stickl-right
+sleep 3
+$CLI keyup   stickl-right
+
+# 摇杆幅度:八方向名写死满量程,轻推慢走要走 stick
+$CLI stick 16000 0        # 轻推右走
+$CLI stick 32767 0        # 推满冲刺
+
+# 脚本:走一遍 / 循环跑
+$CLI act "hold:stick:16000x0, a, wait:400"
+$CLI auto "hold:stickl-right, a, wait:300" --for 10
+
+# 注入成功但应用没反应 -> 查手柄坐在哪一格
+$CLI who
+
 # 拉日志排查
 $CLI get /SwLink.log /tmp/swlink.log
 ```
@@ -271,12 +340,15 @@ md5 -q /tmp/t.bin /tmp/t2.bin                              # 两行必须相同
 
 | 现象 | 处理 |
 |---|---|
-| `未找到 Switch 设备 16C0:27DA` | 数据线/端口/sysmodule 未就绪，先 `system_profiler` 自检；必要时换机身口或重启主机 |
+| `未找到 Switch 设备 16C0:27DA` | 数据线/端口/sysmodule 未就绪，先 `system_profiler` 自检；必要时换机身口或重启主机。**或改用 `--host <IP>` 走局域网**，不必插线 |
+| `接收响应头超时`（整整 30s） | 设备端 `writeAll` 的 TCP 分支在 `EAGAIN` 时死转，响应永远发不出去。1.8.0 已修（睡 20ms 再试 + 限死重试次数）。旧版只能重启主机 |
 | `claim_interface: Access denied`、`0xe00002d8` | SwLink.app 仍占用，退出后重试 |
-| `设备错误 3` | 多为远端父路径不存在（文件路径被当目录拼接）；用完整目标路径 |
+| `设备错误 3` | 多为远端父路径不存在（文件路径被当目录拼接）；用完整目标路径。**先 `mkdir` 再 `put` 会多套一层目录**——`put` 的语义是「目标是已存在目录才拼文件名」 |
 | `设备错误 2` | 路径不存在 |
+| `设备错误 1` | 文件被运行中的容器锁住（容器运行中无法覆盖自身 NRO），按 B 完全退出后再传 |
 | `注入失败: 接收响应时连接断开` | 文件线程被卡死（见 automation.md 的 pmshell 案例）；重启主机恢复 |
-| `key` 成功但界面无反应 | 掌机模式方向键被映射为 None，改用 `stickl-*`；或前台应用不是 borealis 系 |
+| `key` 成功但界面无反应 | 先跑 `who`：虚拟手柄挂的是 `FullKey3 + Bluetooth`，**独占玩家位**，可能坐在应用没扫到的那一格。其次是掌机模式方向键被映射为 None，改用 `stickl-*` |
+| `key down,a` 与 `key down+a` 结果相同 | 逗号的分步语义丢了，整串被 OR 成一次下发。1.8.0 已修 |
 | `key stickl-right` 出 Home / `key stickl-down` 同时截图 | CLI 与 sysmodule 没同步升级到 1.7.0+（旧版把摇杆右/下和 Home/Capture 共用 18/19 位） |
 | `key capture` 变成摇杆下推、没截图 | 旧版 CLI 配新版 sysmodule：协议位已改，需把 CLI 升级到 1.7.0+ |
 | 下载得到 0 字节 | 旧固件 `Stat` 对齐填充导致解析错位，升级设备端 nsp |
