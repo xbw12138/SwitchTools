@@ -1,6 +1,6 @@
 ---
 name: swlink-cli
-description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlink-cli 的使用教程，含设备端安装（商店一键装或手动装 sysmodule）、上传下载、目录递归传输、NRO 推送、按键注入自动化、NRO 自动启动、Wi-Fi 串流与 USB 排障。当需要命令行批量操作 Switch SD 卡文件、推送 NRO、脚本驱动 Switch 界面（按键注入/自动启动）、安装 SwLink sysmodule 或排查 16C0:27DA 连接问题时使用。
+description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlink-cli 的使用教程，含设备端安装（商店一键装或手动装 sysmodule）、上传下载、目录递归传输、NRO 推送、按键/摇杆/原子状态注入自动化、串流取帧 watch（JPEG/原始流）、NRO 自动启动、Wi-Fi 串流与 USB 排障。当需要命令行批量操作 Switch SD 卡文件、推送 NRO、脚本或 AI 驱动 Switch 界面（按键注入/取画面/自动启动）、安装 SwLink sysmodule 或排查 16C0:27DA 连接问题时使用。
 ---
 
 # swlink-cli 使用教程
@@ -10,7 +10,9 @@ description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlin
 除了文件传输，1.5.0 起还能**注入按键**与**启动 NRO**，1.6.0 起支持**坐标点击**，
 1.7.0 修复了**摇杆方向与 Home/截图撞位**，1.8.0 补齐**长按、组合键、分步、摇杆模拟量
 与脚本**，并新增 **`who` 诊断**，1.9.0 新增**常驻服务 `serve`**（注入类命令自动走
-Unix socket，省掉每条命令起进程的开销，并有配套的网页手柄 `scripts/pad-cli.py`）。
+Unix socket，省掉每条命令起进程的开销，并有配套的网页手柄 `scripts/pad-cli.py`），
+1.10.0 新增**串流取帧 `watch`**（JPEG 最新帧 / H.264 原始流）、**原子状态 `state`**
+（一次请求同时写按键掩码与双摇杆）与设备端 **5 秒无输入看门狗**（客户端崩溃自动归零）。
 按键注入与坐标点击是 Switch 应用自动化测试的基础。
 
 配套资源（与本文件同目录；仓库内位于 `skills/swlink-cli/`）：
@@ -26,7 +28,8 @@ Unix socket，省掉每条命令起进程的开销，并有配套的网页手柄
 1. 设备端已部署 SwLink sysmodule（title id `00FF0000A53B5A57`，`/atmosphere/contents/00FF0000A53B5A57/exefs.nsp`），且主机已开机
    - 最省事：Switch 上打开 NXMiniApp 容器 → 应用商店 → **SwLink** → 安装 → 重启主机；之后可一键升级
    - 手动装：解压 `dist/swlink-sysmodule-sd.zip` 到 SD 卡根目录（含 `exefs.nsp`、`toolbox.json`、`flags/boot2.flag`）
-   - 当前版本 **1.7.0**：摇杆八个方向改走模拟量通道，`stickl-down` 不再截图、`stickl-right` 不再出 Home、`stickr-*` 也可用；1.6.0 新增 `touch` 坐标点击；1.5.0 新增 `key` 按键注入与 `launch`；1.2.0 起支持局域网文件通道
+   - 当前版本 **1.10.0**：新增原子 `state` 命令、key/stick 状态合并与 5 秒看门狗；1.9.0 新增常驻服务 `serve`；1.8.0 新增长按/脚本/`who`；1.7.0 摇杆八方向改走模拟量、不再与 Home/截图撞位；1.6.0 新增 `touch`；1.5.0 新增 `key`/`launch`；1.2.0 起支持局域网文件通道
+   - **1.10.0 的 `state` 与看门狗在 sysmodule 里，需重新安装并重启主机才生效**；旧版 sysmodule 收到 `state` 会返回 `设备错误 2`（BAD_REQUEST）
    - **1.7.0 起 CLI 与 sysmodule 必须一起升级**：协议里的 `home`/`capture` 改用独立高位（bit24/25），旧版 CLI 的 `capture` 发给新版 sysmodule 会被当成摇杆下推
 2. USB-C **数据线**直插 Mac 机身口，不经过 hub / 扩展坞 / 显示器
 3. Switch 屏幕亮着、未休眠
@@ -92,6 +95,8 @@ cd switch && make                # 产物: switch/swlink.nsp
 | `key <按键>[,<按键>…]` | 注入按键到前台应用。加号 = 同时按（`key l+r`），逗号 = 分步按（`key down,a`） |
 | `keydown <按键>` / `keyup <按键>` | 持续按住 / 释放。打游戏要移动或开火时用，`key` 的脉冲放不住 |
 | `stick <lx> <ly> [rx] [ry]` | 摇杆模拟量，各分量 `-32767..32767`。八方向名写死满量程，**轻推慢走要走这个** |
+| `state <按键串\|none> [lx ly [rx ry]]` | 原子控制器状态：一次请求写入按键掩码 + 双摇杆（绝对快照）。`none 0 0` 即全部释放，详见下文 |
+| `watch [--raw] [--fps N] [--quality N] [--once] [--out 路径]` | 接收串流视频：默认输出 JPEG 最新帧，`--raw` 输出 H.264 原始流，详见下文 |
 | `act <按键脚本>` | 按顺序走一遍脚本就退出（不循环） |
 | `auto <按键脚本>` | 循环下发脚本，直到 `--for <秒>` 或 Ctrl-C |
 | `touch <x> <y>` | 注入坐标点击（默认屏幕物理像素；`--norm` 当 0-1 归一化值；`--save <路径>` 点击后拉回截图） |
@@ -119,7 +124,7 @@ $CLI serve --stop     # 停止
 
 工作原理与稳定性要点：
 
-- **注入类命令自动路由**：`key` / `keydown` / `keyup` / `stick` / `touch` / `who`
+- **注入类命令自动路由**：`key` / `keydown` / `keyup` / `stick` / `state` / `touch` / `who`
   启动时先探测 `/tmp/swlink-<uid>-<目标>.sock`（目标是 `usb` 或 `host[:port]`），
   连得上就走常驻服务，连不上就**自动回落直连**——没起服务也能用，只是慢约 20ms
 - **不常驻设备连接**：设备端文件服务一次只服务一个客户端（`net_server.c` 顺序
@@ -128,7 +133,10 @@ $CLI serve --stop     # 停止
 - 服务内用一把互斥锁串行执行（设备本来也只能一次服务一个请求）
 - 空闲超时（默认 300s）自动退出；`serve --stop` 主动停；已有实例时再启动会拒绝
   而不会抢；死 socket 自动清理重建
-- **设备端零改动**：不换 sysmodule、不用重启主机、协议不变
+- **退出前自动归零**：`serve` 被 Ctrl-C / `--stop` / 空闲退出前会尽力发一次
+  `state none 0 0 0 0`，即使正按着键或推着摇杆也会松开（设备端 5 秒看门狗再兜一层底）
+- `serve` 本身只是本机进程，不要求改设备端；但 `state` 与看门狗属于 **1.10.0
+  sysmodule**，旧 sysmodule 仍只能用 `key/keydown/keyup/stick/touch/who`
 
 ### 网页手柄：`scripts/pad-cli.py`
 
@@ -143,6 +151,57 @@ python3 scripts/pad-cli.py --host 192.168.31.164    # 浏览器自动打开 127.
 服务端队列**只保留最新一个摇杆值**（旧值丢弃）再用 `stick` 发出。右上角显示
 `serve/直连 · 队列 N · 上次 xx ms`。它说明了为什么 App 手感丝滑：本地立刻反馈 +
 后台发送 + 值变了才发 + 旧值丢弃。没起 `serve` 时它会回落到「每次起一个 CLI 进程」。
+
+### 串流取帧：`watch`（1.10.0）
+
+`watch` 走串流通道（TCP `12345` / USB 串流接口），把画面交出来给脚本或 AI 用：
+
+```sh
+# 单张截图：拿到第一帧就退出（真机实测约 200ms 出 1280x720 JPEG）
+$CLI watch --once --out /tmp/frame.jpg
+
+# 连续最新帧：原子覆盖同一个文件（先写 .tmp 再 rename，读方不会看到半张图）
+$CLI watch --fps 10 --quality 80 --out /tmp/live.jpg
+
+# 写到 stdout：连续模式为 [u32 小端长度][JPEG] 帧；--once 为单张 JPEG 原字节
+$CLI watch --fps 10 > /tmp/frames.bin
+
+# 原始流：不解码，直接输出 H.264 Annex-B，可接 ffmpeg 等外部解码
+$CLI watch --raw --out /tmp/raw.h264
+```
+
+- `--fps N`：最高出帧率（默认 10），**有新解码帧才输出**，不重复发旧帧
+- `--quality N`：JPEG 质量 1-100（默认 80）
+- `--out 路径`：JPEG 模式下原子覆盖该文件；不给或 `-` 则写 stdout
+- `--once`：拿到第一帧就退出，适合做单次视觉断言
+- `--raw`：只复用 `StreamClient` 收 H.264 NAL，不做解码
+
+**单客户端限制**：设备端 Wi-Fi 串流同一时刻只允许一个客户端，所以 `watch` 运行时
+**SwLink.app 必须先退出**；反过来 App 开着时 `watch` 和 CLI 文件命令都会在握手阶段
+`连接断开`。`serve`/文件通道是另一条 TCP `12347`，与 `watch` 可以同时用。
+（实际现象与排查：`watch` 报 `等待 HELLO 时连接断开` 先 `pgrep -fl SwLink.app`。）
+
+### 原子状态 `state` 与 5 秒看门狗（1.10.0）
+
+分开发 `key` / `stick` 是两条请求，中间会有几十毫秒错位；而且 1.10.0 之前设备端
+`handleStick` 会清掉 buttons、`handleKey` 会重算摇杆，两者互相覆盖。`state` 一次
+请求写入完整快照：
+
+```sh
+$CLI state a 16000 0          # 按着 A + 左摇杆半推右（同一帧生效）
+$CLI state a+b 32767 0 0 0    # A+B + 左摇杆推满
+$CLI state none 0 0           # 全部释放（release-all）
+```
+
+- 按键串用 `+` 组合，`none` / `-` / `0` 表示不按键；摇杆分量可省略（0 个或 2 个或 4 个）
+- `keys=0` 且四轴全 0 就是全部释放；请求会清掉未决的 250ms 脉冲，以最新快照为准
+- **1.10.0 起 `key` / `stick` 也保留另一半状态**：`keydown a` 后再 `stick 16000 0`
+  不会把 A 清掉；`keyup a` 也不会把摇杆归零
+- **看门狗**：设备端 5 秒内没收到任何注入命令（`key/keydown/keyup/stick/state`），
+  自动把按键与摇杆全部归零并写日志 `看门狗: 5 秒无输入,已归零`。客户端被
+  `kill -9`、断网、崩溃都不会让角色一直跑下去
+- 因此持续超过 5 秒的 `keydown` / `state` 需要定时重发（例如 1-2 秒刷一次）维持；
+  `serve` 停止时也会主动发一次 `state none 0 0 0 0` 归零
 
 ### 按键脚本语法
 
@@ -240,8 +299,11 @@ y 轴符号取自 Switch 原始约定：**向下为正**。borealis 自己会取
    `stickl-*`。见 `AnyCloud/library/borealis/library/lib/platforms/switch/switch_input.cpp`
    的 `SWITCH_BUTTONS_HALF_MAPPING`。
 2. **`key` 是满量程的一拍。** 它是「置位 → 250ms → 清位」的脉冲。要中间量（半推、
-   轻推慢走）用 `stick <lx> <ly>`；要持续按住用 `keydown` / `keyup`。
-   八方向名（`stickl-right` 等）一律写满量程，**没有轻推语义**。
+   轻推慢走）用 `stick <lx> <ly>` 或 `state`；要持续按住用 `keydown` / `keyup` /
+   `state`。八方向名（`stickl-right` 等）一律写满量程，**没有轻推语义**。
+3. **超过 5 秒无命令会被看门狗归零。** `keydown` 或 `state` 按住不放后如果长时间
+   不再发任何注入命令，第 5 秒设备会自动归零；需要长按请每隔几秒重发一次，或改用
+   `auto` / 自己的控制循环。这是防客户端崩溃卡键的安全兜底，不是缺陷。
 
 ### 截图
 
@@ -354,6 +416,15 @@ $CLI key a
 $CLI stick 16000 0
 $CLI serve --stop
 
+# 原子状态:一次写按键 + 双摇杆,全 0 即释放
+$CLI state a 16000 0
+$CLI state none 0 0
+
+# 串流取帧(注意先退出 SwLink.app)
+$CLI watch --once --out /tmp/frame.jpg
+$CLI watch --fps 10 --quality 80 --out /tmp/live.jpg
+$CLI watch --raw --out /tmp/raw.h264
+
 # 拉日志排查
 $CLI get /SwLink.log /tmp/swlink.log
 ```
@@ -408,6 +479,11 @@ md5 -q /tmp/t.bin /tmp/t2.bin                              # 两行必须相同
 | 锁屏唤醒后设备消失/连不上 | 唤醒后监听 socket 会失效，设备端 200ms 后自动重建；等 1~2 秒重试，日志出现 `TCP accept 异常 errno` 后跟 `TCP 监听` 即正常 |
 | 开机后 SD 卡上没有 `SwLink.log` | sysmodule 未加载（多因 NPDM 能力声明被固件拒绝）；换 1.1.0 及以后的包 |
 | `已有 serve 在运行(...)` | 同一目标已有一个常驻服务。用现成的即可，或先 `$CLI serve --stop` |
+| `watch` 报 `串流握手失败: 等待 HELLO 时连接断开` | 多半是 **SwLink.app 还开着**占住了 12345 串流（或 12347 文件）；先退出 App。设备休眠/未开机也会如此 |
+| `watch` 跑不起来或文件命令也连不上 | 两者同时跑时别用 App；`ls`/`who` 失败也检查 App 是否占用文件通道 |
+| `state` 报 `设备错误 2` | sysmodule 还是旧版（<1.10.0）；推新 `exefs.nsp` 并重启主机 |
+| 按住超过 5 秒自己松开 | 设备端看门狗归零（客户端超过 5 秒没发任何注入命令）；长按需定时刷新 |
+| `watch` 输出 JPEG 很大/很小 | 调 `--quality`（1-100）；默认 10fps，只有新帧才输出 |
 | 命令变慢约 20ms | 常驻服务已退出（默认空闲 300s 自动退）→ 自动回落直连。需要时重新 `$CLI serve --idle 0` |
 | 只有注入类命令走 serve | `ls/get/put/act/auto` 等仍直连（设计如此），不要指望它们经过服务 |
 

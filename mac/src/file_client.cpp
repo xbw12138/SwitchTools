@@ -343,6 +343,17 @@ bool FileClient::stick(int lx, int ly, int rx, int ry, int mode)
     return request(SwlinkFt_Stick, 0, (uint64_t)mode, payload, out);
 }
 
+bool FileClient::state(uint64_t keys, int lx, int ly, int rx, int ry)
+{
+    SwlinkFtStatePayload st = {};
+    st.keys = keys;
+    st.lx = lx; st.ly = ly; st.rx = rx; st.ry = ry;
+    std::vector<uint8_t> payload((const uint8_t*)&st,
+                                 (const uint8_t*)&st + sizeof(st));
+    std::vector<uint8_t> out;
+    return request(SwlinkFt_State, 0, 0, payload, out);
+}
+
 bool FileClient::launch(const std::string& remotePath, const std::string& args)
 {
     /* payload = [u16 len][path][u16 len][args];args 为空时写 0 长度 */

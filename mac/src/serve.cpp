@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -177,6 +178,44 @@ static bool execLine(const std::string& line, const std::string& host, uint16_t 
             if (!files.stick(lx, ly, rx, ry)) { out = files.lastError(); ok = false; }
             else out += "完成";
         }
+    } else if (cmd == "state") {
+        std::istringstream iss(rest);
+        std::string spec;
+        std::vector<int> nums;
+        int v = 0;
+        if (!(iss >> spec)) { out = "state 需要 <按键串|none> [lx ly [rx ry]]"; ok = false; }
+        else {
+            while (iss >> v) nums.push_back(v);
+            if (!iss.eof()) { out = "state 参数格式错误"; ok = false; }
+            else if (!nums.empty() && nums.size() != 2 && nums.size() != 4) {
+                out = "state 摇杆分量需为 0、2 或 4 个"; ok = false;
+            }
+        }
+        if (ok) {
+            uint64_t keys = 0;
+            if (!(spec == "none" || spec == "-" || spec == "0")) {
+                if (!parseKeyCombo(spec, keys)) { out = "按键解析失败"; ok = false; }
+            }
+            int lx = 0, ly = 0, rx = 0, ry = 0;
+            if (ok && nums.size() >= 2) {
+                lx = nums[0]; ly = nums[1];
+                if (nums.size() == 4) { rx = nums[2]; ry = nums[3]; }
+                auto inRange = [](int x) { return x >= -32767 && x <= 32767; };
+                if (!inRange(lx) || !inRange(ly) || !inRange(rx) || !inRange(ry)) {
+                    out = "摇杆分量必须在 -32767..32767"; ok = false;
+                }
+            }
+            if (ok) {
+                if (!files.state(keys, lx, ly, rx, ry)) { out = files.lastError(); ok = false; }
+                else {
+                    char buf[96];
+                    snprintf(buf, sizeof(buf),
+                             "注入状态 keys=0x%llx L(%d,%d) R(%d,%d),完成",
+                             (unsigned long long)keys, lx, ly, rx, ry);
+                    out = buf;
+                }
+            }
+        }
     } else if (cmd == "touch") {
         int x = 0, y = 0;
         if (sscanf(rest.c_str(), "%d %d", &x, &y) < 2) {
@@ -312,6 +351,14 @@ int serveMain(const std::string& host, uint16_t filePort, int idleSec)
             printf("空闲 %ds,退出\n", idleSec);
             break;
         }
+    }
+
+    /* 退出前把输入归零一次(设备端 5s 看门狗也会兜底)。
+       避免 serve 被 Ctrl-C / --stop 时摇杆或按键还卡在按下状态 */
+    {
+        std::lock_guard<std::mutex> lk(g_execMutex);
+        std::string rel;
+        execLine("state none 0 0 0 0", g_host, g_filePort, rel);
     }
 
     ::close(lfd);

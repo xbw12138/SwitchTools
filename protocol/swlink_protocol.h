@@ -136,6 +136,10 @@ typedef enum {
                             响应 payload: [u8 count] 后接 count 组,每组 28 字节
                             [u64 buttons][s32 stick_l.x/y][s32 stick_r.x/y]
                             [u8 deviceType][u8 npadInterfaceType][u8 pad x2] */
+    SwlinkFt_State  = 15,/* 原子控制器状态:一次写完整按键掩码 + 双摇杆。
+                            与 Key/Stick 的区别是绝对状态而非增量/分步:
+                            payload = SwlinkFtStatePayload(24 字节),
+                            keys=0 且四轴为 0 即全部释放(release-all) */
 } SwlinkFtCmd;
 
 /* SwlinkFt_Key 的按键位掩码。这里是「意图位」,设备端不再原样透传给 hiddbg:
@@ -205,6 +209,14 @@ enum {
     SWLINK_SYSKEY_CAPTURE    = 6,
 };
 
+/* SwlinkFt_State 的 payload:24 字节。keys 用 SWLINK_KEY_* 意图位,
+   四个分量范围 -32767..32767。整份状态一次性写入,不会出现
+   「按键送达了、摇杆还没送达」的撕裂 */
+typedef struct {
+    uint64_t keys;
+    int32_t  lx, ly, rx, ry;
+} SwlinkFtStatePayload;
+
 /* 40 字节,请求与响应共用;响应中 status 非 0 即失败 */
 typedef struct {
     uint32_t magic;       /* SWLINK_FT_MAGIC */
@@ -245,11 +257,13 @@ static_assert(sizeof(SwlinkHandshakeRequest) == 16, "handshake request size");
 static_assert(sizeof(SwlinkHandshakeResponse) == 8, "handshake response size");
 static_assert(sizeof(SwlinkStreamHeader) == 18, "stream header size");
 static_assert(sizeof(SwlinkFtHeader) == 40, "ft header size");
+static_assert(sizeof(SwlinkFtStatePayload) == 24, "ft state payload size");
 static_assert(sizeof(SwlinkDiscoveryMsg) == 24, "discovery msg size");
 #else
 _Static_assert(sizeof(SwlinkHandshakeRequest) == 16, "handshake request size");
 _Static_assert(sizeof(SwlinkHandshakeResponse) == 8, "handshake response size");
 _Static_assert(sizeof(SwlinkStreamHeader) == 18, "stream header size");
 _Static_assert(sizeof(SwlinkFtHeader) == 40, "ft header size");
+_Static_assert(sizeof(SwlinkFtStatePayload) == 24, "ft state payload size");
 _Static_assert(sizeof(SwlinkDiscoveryMsg) == 24, "discovery msg size");
 #endif

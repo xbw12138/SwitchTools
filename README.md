@@ -14,9 +14,10 @@ USB 线或同一 Wi-Fi 连接 Switch(大气层 Atmosphere)与 macOS,实现 **游
 ```
 
 - **接口 0(串流)**:OUT 握手 / IN 复用视频+音频包流(18B 头 + payload)
-- **接口 1(文件)**:40B 请求/响应头 + payload,**13 条命令** —— 文件类 9 条
-  (PING/LIST/STAT/READ/WRITE/STATFS/MKDIR/DELETE/RENAME) + 自动化类 4 条
-  (KEY 按键注入 / TOUCH 坐标点击 / LAUNCH 启动 NRO / EXIT 保留位)
+- **接口 1(文件)**:40B 请求/响应头 + payload,**16 条命令** —— 文件类 9 条
+  (PING/LIST/STAT/READ/WRITE/STATFS/MKDIR/DELETE/RENAME) + 自动化/诊断类 7 条
+  (KEY 按键注入 / TOUCH 坐标点击 / STICK 摇杆模拟量 / STATE 原子按键+双摇杆 /
+  WHO 手柄诊断 / LAUNCH 启动 NRO / EXIT 保留位)
 - **无线**:TCP `12345` 复用同一套握手与包格式;UDP `12346` 负责局域网发现;TCP `12347` 是独立的 SD 卡文件通道
 - 协议契约见 [protocol/swlink_protocol.h](protocol/swlink_protocol.h),USB VID:PID = `16C0:27DA`
 
@@ -103,7 +104,7 @@ open SwLink.app
 
 图形界面之外还提供一个命令行工具,共用同一套 USB 协议,适合脚本/批量操作:
 
-**免编译直接用**(通用二进制,同时支持 Apple Silicon 与 Intel;已内置 libusb,Gatekeeper 首次运行需放行):
+**免编译直接用**(macOS arm64 / Apple Silicon,已内置 libusb 与 FFmpeg 依赖库,Gatekeeper 首次运行需放行):
 
 ```sh
 curl -LO https://raw.githubusercontent.com/xbw12138/SwitchTools/main/dist/swlink-cli-macos-universal.zip
@@ -112,7 +113,7 @@ xattr -dr com.apple.quarantine swlink-cli
 ./swlink-cli/cli/swlink-cli ls /switch
 ```
 
-`swlink-cli` 与 `libusb-1.0.0.dylib` 必须放在同一目录(二进制通过 `@loader_path` 找依赖)。
+`swlink-cli` 与 `dist/cli` 内全部 `.dylib` 必须放在同一目录(二进制通过 `@loader_path` 找依赖)。
 
 **从源码构建**:
 
@@ -140,10 +141,10 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 **自动化操作**(让脚本代替手点 Switch):
 
 ```sh
-# 常驻服务:注入类命令(key/keydown/keyup/stick/touch/who)自动走 Unix socket,
+# 常驻服务:注入类命令(key/keydown/keyup/stick/state/touch/who)自动走 Unix socket,
 # 省掉每条命令起进程的 ~20ms;没起服务时自动回落直连,写法完全不变
 ./build/swlink-cli serve --idle 0          # --idle 秒后自动退出,0 不限时
-./build/swlink-cli serve --stop            # 停止
+./build/swlink-cli serve --stop            # 停止(退出前自动发一次全部归零)
 ```
 
 ```sh
@@ -155,6 +156,16 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 ./build/swlink-cli key capture                  # 截图(同 shot)
 ./build/swlink-cli key stickl-down,a            # 组合:下推后确认
 
+# 原子状态:一次请求同时写按键掩码 + 双摇杆(绝对快照,不会撕裂)
+./build/swlink-cli state a 16000 0          # A + 左摇杆半推右
+./build/swlink-cli state a+b 32767 0 0 0    # A+B + 左摇杆推满
+./build/swlink-cli state none 0 0           # 全部释放(release-all)
+
+# 串流取帧(先退出 SwLink.app,单客户端限制):默认 JPEG,可按帧率覆盖最新文件
+./build/swlink-cli watch --once --out /tmp/frame.jpg
+./build/swlink-cli watch --fps 10 --quality 80 --out /tmp/live.jpg
+./build/swlink-cli watch --raw --out /tmp/raw.h264   # 原始 H.264 Annex-B
+
 # 坐标点击:x/y 为屏幕物理像素(与截图 1:1)
 ./build/swlink-cli touch 640 360                # 点屏幕正中
 ./build/swlink-cli touch 0.5 0.5 --norm         # 归一化写法(乘 1280x720)
@@ -165,7 +176,7 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 ./build/swlink-cli get /emuMMC/SD00/Nintendo/Album/2026/12/31/<名>.jpg ./s.jpg
 ```
 
-**三个必须知道的点**(详见 [skill 说明](skills/swlink-cli/SKILL.md)):
+**几个必须知道的点**(详见 [skill 说明](skills/swlink-cli/SKILL.md)):
 
 - **掌机模式下方向键无效**:borealis 把 `HidNpadButton_Up/Down/Left/Right` 映射为
   `None`,导航要用 `stickl-*`
@@ -173,7 +184,12 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
   `analog_stick_l/r`,由 HID 自动合成应用侧伪方向键;不再碰 `buttons` 的
   Home/Capture 位,所以左右摇杆都能用且无副作用
 - **CLI 与 sysmodule 必须一起升级**:1.7.0 起 `home`/`capture` 改用独立协议位
-  (bit24/25),旧版 CLI 配新版 sysmodule 会让 `capture` 变成摇杆下推
+  (bit24/25),旧版 CLI 配新版 sysmodule 会让 `capture` 变成摇杆下推；1.10.0 的
+  `state` 与设备端看门狗也需要同步更新 sysmodule 并重启主机
+- **5 秒看门狗**:客户端超过 5 秒没有任何注入命令，设备自动把按键/摇杆归零，防止
+  崩溃或断网后角色一直跑；长按要定时刷新
+- **`watch` 与 SwLink.app 二选一**:Wi-Fi 串流单客户端，用 `watch` 前先退出 App；
+  文件通道 `12347` 与 `serve` 不受影响
 
 > 自动化能力**只有 CLI 入口**,SwLink.app 图形界面没有对应按钮。
 > 完整按键表与验证脚本见 [skills/swlink-cli/](skills/swlink-cli/)。
@@ -189,7 +205,9 @@ python3 scripts/pad-cli.py --host 192.168.31.164     # 浏览器自动打开 127
 显示 `serve/直连 · 队列 N · 上次 xx ms`。它复刻了 App 的丝滑来源:本地立刻反馈 +
 后台发送 + 值变了才发 + 旧值丢弃。
 
-> swlink-cli 与 SwLink.app **不能同时占用设备**,使用前先退出 App(USB 接口是独占的)。
+> swlink-cli 与 SwLink.app **不能同时占用设备**,使用前先退出 App(USB 接口独占;
+> Wi-Fi 下串流 12345 与文件 12347 也都是单客户端)。`dist/cli` 里已自带 CLI 需要的
+> FFmpeg 等 dylib,必须与 `swlink-cli` 同目录。
 
 ## 四、限制与注意事项
 
@@ -210,13 +228,13 @@ python3 scripts/pad-cli.py --host 192.168.31.164     # 浏览器自动打开 127
 ## 目录结构
 
 ```
-protocol/swlink_protocol.h   两端唯一协议契约(13 条命令 + 按键位掩码)
+protocol/swlink_protocol.h   两端唯一协议契约(16 条命令 + 按键位掩码)
 switch/                      sysmodule(devkitPro 工程)
   source/usb_link.c          usb:ds 双接口初始化与端点读写
   source/capture.c           grc:d 采集(H.264+PCM,SPS/PPS 注入)
   source/stream_server.c     握手 + 流发送(视频 main 线程,音频独立线程,USB/TCP 共用)
   source/net_server.c        无线接入:TCP 串流监听 / TCP 文件监听 / UDP 设备发现
-  source/file_server.c       SD 卡文件服务 + 按键/触摸注入(hiddbg,原生 fs IPC,无堆)
+  source/file_server.c       SD 卡文件服务 + 按键/摇杆/state 注入与 5s 看门狗(hiddbg,原生 fs IPC)
   source/main.c              入口,2MB 静态堆,拉起各线程
   Makefile / swlink.json     构建配置(title id 00FF0000A53B5A57)
 mac/                         macOS 客户端(CMake 工程)
@@ -225,11 +243,13 @@ mac/                         macOS 客户端(CMake 工程)
   src/link.hpp               传输层抽象接口(StreamClient/FileClient 只依赖它)
   src/usb_link.cpp/.hpp      libusb 连接/握手/端点读写
   src/net_link.cpp/.hpp      Wi-Fi:TCP 连接、局域网发现,复用同一套包协议
-  src/stream_client.cpp/.hpp 流拆包线程
-  src/video_decoder.cpp/.hpp FFmpeg H.264 解码 -> SDL YUV 纹理
+  src/stream_client.cpp/.hpp 流拆包线程(USB/TCP 共用,watch 与 App 共用)
+  src/h264_decoder.cpp/.hpp  纯 FFmpeg H.264 解码核心(无 SDL 依赖)
+  src/video_decoder.cpp/.hpp App 用 SDL 纹理包装(基于 h264_decoder)
+  src/jpeg_encoder.cpp/.hpp  CLI watch 用 YUV420P -> JPEG(swscale + MJPEG)
   src/audio_output.cpp/.hpp  SDL 音频队列(积压 0.5s 丢旧,支持静音)
-  src/file_client.cpp/.hpp   文件传输协议客户端(含 key/touch/launch 封装)
-  src/cli.cpp                命令行工具:文件操作 + 按键/触摸注入 + NRO 启动
+  src/file_client.cpp/.hpp   文件传输协议客户端(含 key/stick/state/touch/launch 封装)
+  src/cli.cpp                命令行工具:文件操作 + 注入 + watch 取帧 + NRO 启动
   src/serve.cpp/.hpp         常驻服务:Unix socket 收注入命令,进程内复用 FileClient
   src/main.cpp               ImGui 界面(串流/文件/NRO 推送/帮助 四页)
 scripts/pad-cli.py           网页手柄演示:交互全部走 swlink-cli 常驻服务

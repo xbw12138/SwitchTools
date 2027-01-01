@@ -9,8 +9,12 @@
 #include "file_client.hpp"
 #include "script.hpp"
 #include "serve.hpp"
+#include "stream_client.hpp"
+#include "h264_decoder.hpp"
+#include "jpeg_encoder.hpp"
 #include "../../protocol/swlink_protocol.h"
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -51,6 +55,11 @@ static void usage()
         "        (以上均只走文件通道,不开串流 —— 按键与画面完全解耦)\n"
         "  stick <lx> <ly> [rx] [ry]    摇杆模拟量(-32767..32767)\n"
         "                               方向键写死满量程,轻推慢走要走这个\n"
+        "  state <按键串|none> [lx ly [rx ry]]\n"
+        "                               原子控制器状态:一次请求同时写按键掩码与\n"
+        "                               双摇杆(绝对快照,不是增量)。按键串用加号\n"
+        "                               组合(a+b),none 表示不按;全 0 即全部释放。\n"
+        "                               例:state a 16000 0  /  state none 0 0\n"
         "  touch <x> <y>                注入坐标点击(屏幕像素坐标)\n"
         "        --save <路径>          点击后存一张截图到该路径\n"
         "        --norm                 把 x/y 当 0-1 归一化值(乘 1280x720)\n"
@@ -61,6 +70,18 @@ static void usage()
         "                               两个摇杆、deviceType 与 interfaceType。\n"
         "                               查「注入成功但应用无反应」用 ——\n"
         "                               iface=2(Rail) 才与现有手柄合并\n"
+        "  watch [--raw] [--fps N] [--quality N] [--once] [--out 路径]\n"
+        "                               接收串流视频,Ctrl-C 停止。默认解码为 JPEG:\n"
+        "                                 --out 文件  每帧原子覆盖该文件(Agent 读最新帧)\n"
+        "                                 无 --out    写 stdout:连续模式为\n"
+        "                                             [u32 小端长度][JPEG] 帧;\n"
+        "                                             --once 为单张 JPEG 原字节\n"
+        "                                 --fps N     最高出帧率,默认 10(有新帧才输出)\n"
+        "                                 --quality N JPEG 质量 1-100,默认 80\n"
+        "                                 --once      拿到第一帧就退出\n"
+        "                                 --raw       不编码,输出 H.264 Annex-B 原始流\n"
+        "                               只走视频通道(12345),可与 serve 同时使用;\n"
+        "                               此时 SwLink.app 不能再连串流(单客户端)\n"
         "\n"
         "按键名:key  a b x y l r zl zr plus minus left up right down\n"
         "        stickl stickr                   摇杆按压\n"
@@ -174,6 +195,237 @@ static bool runAuto(FileClient& files, const std::vector<AutoStep>& steps, int f
     }
     printf("共下发 %d 步\n", n);
     return true;
+}
+
+struct WatchOptions {
+    bool raw = false;
+    int fps = 10;
+    int quality = 80;
+    bool once = false;
+    std::string outPath;   /* 空或 "-" 表示 stdout */
+};
+
+/* 原子覆盖写:先写 .tmp 再 rename,读方不会看到半张 JPEG */
+static bool writeFileAtomic(const std::string& path, const uint8_t* data, size_t len)
+{
+    const std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    bool ok = fwrite(data, 1, len, f) == len;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { remove(tmp.c_str()); return false; }
+    if (rename(tmp.c_str(), path.c_str()) != 0) { remove(tmp.c_str()); return false; }
+    return true;
+}
+
+/* 串流接收:复用 App 的 StreamClient(拆 18B 包头、丢错误包)。
+   --raw: 把 H.264(Annex-B)原始字节写到 stdout/文件;
+   默认:  解码为 JPEG,按 --fps 只输出有新帧的最新画面。
+   注意:串流必须 handshake(wantVideo=true) 才会推视频;只开文件通道的
+   普通命令不能握手,这里只对 watch 做。 */
+static int runWatch(const std::string& host, const WatchOptions& opt)
+{
+    std::unique_ptr<Link> holder;
+    if (!host.empty()) {
+        auto net = std::make_unique<NetLink>();
+        net->setEndpoint(host, 12345);
+        if (!net->open()) {
+            fprintf(stderr, "连接 %s:12345 失败: %s\n",
+                    host.c_str(), net->lastError());
+            return 1;
+        }
+        holder = std::move(net);
+    } else {
+        auto usb = std::make_unique<UsbLink>();
+        if (!usb->open()) {
+            fprintf(stderr, "连接 Switch 失败: %s\n", usb->lastError());
+            return 1;
+        }
+        holder = std::move(usb);
+    }
+    Link& link = *holder;
+
+    if (!link.handshake(true, false, 0)) {
+        fprintf(stderr, "串流握手失败: %s\n", link.lastError());
+        link.close();
+        return 1;
+    }
+
+    const bool toFile = !opt.outPath.empty() && opt.outPath != "-";
+    const uint64_t t0 = nowMsMono();
+
+    /* 管道对端关闭时别被 SIGPIPE 直接杀进程,自己看 fwrite 返回值 */
+    signal(SIGPIPE, SIG_IGN);
+
+    if (opt.raw) {
+        FILE* out = stdout;
+        if (toFile) {
+            out = fopen(opt.outPath.c_str(), "wb");
+            if (!out) {
+                fprintf(stderr, "打开输出文件失败: %s\n", opt.outPath.c_str());
+                link.close();
+                return 1;
+            }
+        }
+
+        std::atomic<uint64_t> packets{0}, bytes{0};
+        std::atomic<bool> writeErr{false};
+        std::atomic<bool> firstSeen{false};
+
+        StreamClient stream(link);
+        stream.start(
+            [&](const uint8_t* d, uint32_t l, uint8_t) {
+                if (!firstSeen.exchange(true)) {
+                    fprintf(stderr, "收到首个视频包 %u 字节(耗时 %llu ms)\n",
+                            l, (unsigned long long)(nowMsMono() - t0));
+                }
+                if (fwrite(d, 1, l, out) != l) {
+                    writeErr = true;
+                    g_stop = 1;
+                    return;
+                }
+                packets++;
+                bytes += l;
+            },
+            [](const uint8_t*, uint32_t) {},
+            []() {});
+
+        fprintf(stderr, "串流已连接(Ctrl-C 停止)\n");
+        while (!g_stop && stream.running())
+            usleep(50 * 1000);
+
+        /* 先记下是否异常断线,再 stop() 会把 running_ 置 false */
+        const bool dropped = !g_stop && !stream.running();
+        stream.stop();
+        if (out == stdout) fflush(out);
+        else fclose(out);
+        link.close();
+
+        const double secs = (double)(nowMsMono() - t0) / 1000.0;
+        fprintf(stderr, "共收到 %llu 包 / %llu 字节,用时 %.2f 秒\n",
+                (unsigned long long)packets.load(),
+                (unsigned long long)bytes.load(), secs);
+        if (writeErr) {
+            fprintf(stderr, "写出错(输出被关闭?)\n");
+            return 1;
+        }
+        if (dropped) {
+            fprintf(stderr, "串流连接已断开\n");
+            return 1;
+        }
+        return 0;
+    }
+
+    /* ---- JPEG 模式 ---- */
+    H264Decoder dec;
+    if (!dec.init()) {
+        fprintf(stderr, "H.264 解码器初始化失败\n");
+        link.close();
+        return 1;
+    }
+
+    std::atomic<bool> firstPkt{false};
+    StreamClient stream(link);
+    stream.start(
+        [&](const uint8_t* d, uint32_t l, uint8_t) {
+            if (!firstPkt.exchange(true)) {
+                fprintf(stderr, "收到首个视频包 %u 字节(耗时 %llu ms)\n",
+                        l, (unsigned long long)(nowMsMono() - t0));
+            }
+            dec.feed(d, l);
+        },
+        [](const uint8_t*, uint32_t) {},
+        []() {});
+
+    fprintf(stderr, "串流已连接(Ctrl-C 停止)\n");
+
+    JpegEncoder enc;
+    std::vector<uint8_t> yuv, jpg;
+    uint64_t lastSeq = 0;
+    uint64_t emitted = 0, outBytes = 0;
+    bool writeErr = false;
+    bool firstFrameLogged = false;
+    const uint64_t intervalMs = (uint64_t)(1000 / opt.fps);
+    uint64_t nextAt = 0;
+
+    while (!g_stop && stream.running()) {
+        if (!opt.once && intervalMs && nowMsMono() < nextAt) {
+            usleep(2000);
+            continue;
+        }
+        const uint64_t curSeq = dec.framesDecoded();
+        if (curSeq == 0 || curSeq == lastSeq) {
+            usleep(5000);
+            continue;
+        }
+
+        int w = 0, h = 0;
+        uint64_t gotSeq = 0;
+        if (!dec.copyLatestYUV(yuv, w, h, &gotSeq) || gotSeq == lastSeq) {
+            usleep(5000);
+            continue;
+        }
+        lastSeq = gotSeq;
+
+        if (!enc.encode(yuv.data(), w, h, opt.quality, jpg)) {
+            fprintf(stderr, "JPEG 编码失败\n");
+            writeErr = true;
+            break;
+        }
+        if (!firstFrameLogged) {
+            firstFrameLogged = true;
+            fprintf(stderr, "首个解码帧 %dx%d(耗时 %llu ms)\n",
+                    w, h, (unsigned long long)(nowMsMono() - t0));
+        }
+
+        if (toFile) {
+            if (!writeFileAtomic(opt.outPath, jpg.data(), jpg.size())) {
+                fprintf(stderr, "写出错: %s\n", opt.outPath.c_str());
+                writeErr = true;
+                break;
+            }
+        } else if (opt.once) {
+            if (fwrite(jpg.data(), 1, jpg.size(), stdout) != jpg.size()) {
+                writeErr = true;
+                break;
+            }
+            fflush(stdout);
+        } else {
+            const uint32_t n = (uint32_t)jpg.size();
+            const uint8_t hdr[4] = { (uint8_t)(n & 0xff), (uint8_t)((n >> 8) & 0xff),
+                                     (uint8_t)((n >> 16) & 0xff), (uint8_t)((n >> 24) & 0xff) };
+            if (fwrite(hdr, 1, 4, stdout) != 4 ||
+                fwrite(jpg.data(), 1, jpg.size(), stdout) != jpg.size()) {
+                writeErr = true;
+                break;
+            }
+            fflush(stdout);
+        }
+
+        emitted++;
+        outBytes += jpg.size();
+        if (opt.once) break;
+        nextAt = nowMsMono() + intervalMs;
+    }
+
+    const bool dropped = !g_stop && !writeErr && !stream.running();
+    stream.stop();
+    dec.shutdown();
+    link.close();
+
+    const double secs = (double)(nowMsMono() - t0) / 1000.0;
+    fprintf(stderr, "共输出 %llu 帧 / %llu 字节,用时 %.2f 秒\n",
+            (unsigned long long)emitted, (unsigned long long)outBytes, secs);
+    if (writeErr) return 1;
+    if (dropped) {
+        fprintf(stderr, "串流连接已断开\n");
+        return 1;
+    }
+    if (opt.once && emitted == 0) {
+        fprintf(stderr, "未收到可解码帧\n");
+        return 1;
+    }
+    return 0;
 }
 
 /* Switch 掌机屏物理分辨率。相册截图与之 1:1(实测 1280x720),
@@ -462,9 +714,43 @@ int main(int argc, char** argv)
         return serveMain(host, filePort, idleSec);
     }
 
+    if (cmd == "watch") {
+        WatchOptions o;
+        bool jpeg = false;
+        for (int i = 2; i < argc; i++) {
+            const std::string a = argv[i];
+            if (a == "--raw") o.raw = true;
+            else if (a == "--jpeg") jpeg = true;
+            else if (a == "--once") o.once = true;
+            else if (a == "--out" && i + 1 < argc) o.outPath = argv[++i];
+            else if (a.rfind("--out=", 0) == 0) o.outPath = a.substr(6);
+            else if (a == "--fps" && i + 1 < argc) o.fps = atoi(argv[++i]);
+            else if (a.rfind("--fps=", 0) == 0) o.fps = atoi(a.c_str() + 6);
+            else if (a == "--quality" && i + 1 < argc) o.quality = atoi(argv[++i]);
+            else if (a.rfind("--quality=", 0) == 0) o.quality = atoi(a.c_str() + 10);
+            else {
+                fprintf(stderr, "未知的 watch 参数: %s\n", a.c_str());
+                return 1;
+            }
+        }
+        if (o.fps < 1 || o.fps > 60) {
+            fprintf(stderr, "--fps 必须在 1..60\n");
+            return 1;
+        }
+        if (o.quality < 1 || o.quality > 100) {
+            fprintf(stderr, "--quality 必须在 1..100\n");
+            return 1;
+        }
+        if (o.raw && (o.once || jpeg)) {
+            fprintf(stderr, "--raw 不能与 --once/--jpeg 同用\n");
+            return 1;
+        }
+        return runWatch(host, o);
+    }
+
     /* 注入类命令优先交给常驻服务 */
     {
-        static const char* kRouted[] = { "key", "keydown", "keyup", "stick", "touch", "who" };
+        static const char* kRouted[] = { "key", "keydown", "keyup", "stick", "state", "touch", "who" };
         bool routed = false;
         for (const char* r : kRouted)
             if (cmd == r) { routed = true; break; }
@@ -728,6 +1014,38 @@ int main(int argc, char** argv)
             ok = files.stick(lx, ly, rx, ry);
             if (!ok) fprintf(stderr, "注入失败: %s\n", files.lastError().c_str());
             else printf("完成\n");
+        }
+    } else if (cmd == "state") {
+        /* state <按键串|none> [lx ly [rx ry]]:一次写完整控制器状态 */
+        if (argc < 3) { usage(); ok = false; }
+        else {
+            const std::string spec = argv[2];
+            uint64_t keys = 0;
+            if (!(spec == "none" || spec == "-" || spec == "0")) {
+                if (!parseKeyCombo(spec, keys)) ok = false;
+            }
+            const int nargs = argc - 3;
+            int lx = 0, ly = 0, rx = 0, ry = 0;
+            if (ok && nargs != 0 && nargs != 2 && nargs != 4) {
+                fprintf(stderr, "state 按键串后需 0、2 或 4 个摇杆分量\n");
+                ok = false;
+            }
+            if (ok && nargs >= 2) {
+                lx = atoi(argv[3]); ly = atoi(argv[4]);
+                if (nargs == 4) { rx = atoi(argv[5]); ry = atoi(argv[6]); }
+                const auto inRange = [](int v) { return v >= -32767 && v <= 32767; };
+                if (!inRange(lx) || !inRange(ly) || !inRange(rx) || !inRange(ry)) {
+                    fprintf(stderr, "摇杆分量必须在 -32767..32767\n");
+                    ok = false;
+                }
+            }
+            if (ok) {
+                printf("注入状态 keys=0x%llx L(%d,%d) R(%d,%d)\n",
+                       (unsigned long long)keys, lx, ly, rx, ry);
+                ok = files.state(keys, lx, ly, rx, ry);
+                if (!ok) fprintf(stderr, "注入失败: %s\n", files.lastError().c_str());
+                else printf("完成\n");
+            }
         }
     } else if (cmd == "who") {
         /* 诊断:每个玩家位上坐着什么手柄。

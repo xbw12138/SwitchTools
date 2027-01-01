@@ -46,6 +46,9 @@ public:
     /* 摇杆模拟量:四个分量各 -32767..32767,mode 同 key/keyDown/keyUp。
        八方向名(stickl-right)只会写满量程,轻推慢走要走这个 */
     bool stick(int lx, int ly, int rx, int ry, int mode = 0);
+    /* 原子控制器状态:一次请求写入按键掩码 + 双摇杆(绝对快照)。
+       keys=0 且四轴为 0 即全部释放;按键与摇杆同时生效不撕裂 */
+    bool state(uint64_t keys, int lx, int ly, int rx, int ry);
 
     /* 系统认到的一个手柄的输入状态 */
     struct PadSlot {

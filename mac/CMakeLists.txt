@@ -13,6 +13,7 @@ pkg_check_modules(SDL2 REQUIRED sdl2)
 pkg_check_modules(LIBUSB REQUIRED libusb-1.0)
 pkg_check_modules(AVCODEC REQUIRED libavcodec)
 pkg_check_modules(AVUTIL REQUIRED libavutil)
+pkg_check_modules(SWSCALE REQUIRED libswscale)
 
 # ImGui 源码内置在 third_party/imgui(ocornut/imgui v1.91.5),构建时无需联网
 set(IMGUI_DIR "${CMAKE_SOURCE_DIR}/third_party/imgui")
@@ -25,6 +26,7 @@ add_executable(swlink
     src/usb_link.cpp
     src/net_link.cpp
     src/stream_client.cpp
+    src/h264_decoder.cpp
     src/video_decoder.cpp
     src/audio_output.cpp
     src/file_client.cpp
@@ -61,26 +63,37 @@ target_link_libraries(swlink PRIVATE
     ${AVUTIL_LIBRARIES}
 )
 
-# ---- 命令行工具:文件通道 + 按键注入 ----
-# 只有文件操作与按键,故不再编入 stream_client/video_decoder:
-# CLI 因此只依赖 libusb,FFmpeg 与 SDL2 是 App 的事
+# ---- 命令行工具:文件通道 + 按键注入 + watch 串流(JPEG/原始流) ----
+# watch 解码/转 JPEG 需要 FFmpeg(avcodec/avutil/swscale);SDL 仍不链接
 add_executable(swlink-cli
     src/cli.cpp
     src/serve.cpp
     src/usb_link.cpp
     src/net_link.cpp
+    src/stream_client.cpp
+    src/h264_decoder.cpp
+    src/jpeg_encoder.cpp
     src/file_client.cpp
     src/script.cpp
 )
 
 target_include_directories(swlink-cli PRIVATE
     ${LIBUSB_INCLUDE_DIRS}
+    ${AVCODEC_INCLUDE_DIRS}
+    ${AVUTIL_INCLUDE_DIRS}
+    ${SWSCALE_INCLUDE_DIRS}
 )
 target_link_directories(swlink-cli PRIVATE
     ${LIBUSB_LIBRARY_DIRS}
+    ${AVCODEC_LIBRARY_DIRS}
+    ${AVUTIL_LIBRARY_DIRS}
+    ${SWSCALE_LIBRARY_DIRS}
 )
 target_link_libraries(swlink-cli PRIVATE
     ${LIBUSB_LIBRARIES}
+    ${AVCODEC_LIBRARIES}
+    ${AVUTIL_LIBRARIES}
+    ${SWSCALE_LIBRARIES}
 )
 
 # ---- 打包成可直接双击的 SwLink.app ----
