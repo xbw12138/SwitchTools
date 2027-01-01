@@ -27,6 +27,8 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <cerrno>
 
 static void usage()
 {
@@ -70,7 +72,7 @@ static void usage()
         "                               两个摇杆、deviceType 与 interfaceType。\n"
         "                               查「注入成功但应用无反应」用 ——\n"
         "                               iface=2(Rail) 才与现有手柄合并\n"
-        "  watch [--raw] [--fps N] [--quality N] [--once] [--out 路径]\n"
+        "  watch [--raw] [--fps N] [--quality N] [--audio 路径] [--once] [--out 路径]\n"
         "                               接收串流视频,Ctrl-C 停止。默认解码为 JPEG:\n"
         "                                 --out 文件  每帧原子覆盖该文件(Agent 读最新帧)\n"
         "                                 无 --out    写 stdout:连续模式为\n"
@@ -78,6 +80,8 @@ static void usage()
         "                                             --once 为单张 JPEG 原字节\n"
         "                                 --fps N     最高出帧率,默认 10(有新帧才输出)\n"
         "                                 --quality N JPEG 质量 1-100,默认 80\n"
+        "                                 --audio 路径 同时写入 PCM 音频(s16le/48kHz/立体声,\n"
+        "                                             首帧画面输出后开始写,便于对齐视频)\n"
         "                                 --once      拿到第一帧就退出\n"
         "                                 --raw       不编码,输出 H.264 Annex-B 原始流\n"
         "                               只走视频通道(12345),可与 serve 同时使用;\n"
@@ -203,6 +207,47 @@ struct WatchOptions {
     int quality = 80;
     bool once = false;
     std::string outPath;   /* 空或 "-" 表示 stdout */
+    std::string audioPath; /* 非空则同时录制 PCM 音频 */
+};
+
+/* 音频落盘:不经过 stdio 缓冲,进程被 kill 时已写数据也不会丢。
+   gate 在首帧视频真正输出后打开,保证音画起点对齐。 */
+struct WatchAudioWriter {
+    int fd = -1;
+    std::atomic<bool> gate{false};
+    std::atomic<uint64_t> bytes{0};
+
+    bool openPath(const std::string& path)
+    {
+        fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        return fd >= 0;
+    }
+
+    void writeBytes(const uint8_t* data, uint32_t len)
+    {
+        if (fd < 0 || !gate.load(std::memory_order_acquire)) return;
+        size_t off = 0;
+        while (off < len) {
+            ssize_t n = write(fd, data + off, len - off);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            off += (size_t)n;
+        }
+        bytes.fetch_add(off, std::memory_order_relaxed);
+    }
+
+    void closeFile()
+    {
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+
+    ~WatchAudioWriter() { closeFile(); }
 };
 
 /* 原子覆盖写:先写 .tmp 再 rename,读方不会看到半张 JPEG */
@@ -245,7 +290,14 @@ static int runWatch(const std::string& host, const WatchOptions& opt)
     }
     Link& link = *holder;
 
-    if (!link.handshake(true, false, 0)) {
+    WatchAudioWriter audio;
+    const bool wantAudio = !opt.audioPath.empty();
+    if (wantAudio && !audio.openPath(opt.audioPath)) {
+        fprintf(stderr, "打开音频输出文件失败: %s\n", opt.audioPath.c_str());
+        link.close();
+        return 1;
+    }
+    if (!link.handshake(true, wantAudio, wantAudio ? 3 : 0)) {
         fprintf(stderr, "串流握手失败: %s\n", link.lastError());
         link.close();
         return 1;
@@ -279,6 +331,7 @@ static int runWatch(const std::string& host, const WatchOptions& opt)
                     fprintf(stderr, "收到首个视频包 %u 字节(耗时 %llu ms)\n",
                             l, (unsigned long long)(nowMsMono() - t0));
                 }
+                audio.gate.store(true, std::memory_order_release);
                 if (fwrite(d, 1, l, out) != l) {
                     writeErr = true;
                     g_stop = 1;
@@ -287,7 +340,7 @@ static int runWatch(const std::string& host, const WatchOptions& opt)
                 packets++;
                 bytes += l;
             },
-            [](const uint8_t*, uint32_t) {},
+            [&](const uint8_t* d, uint32_t l) { audio.writeBytes(d, l); },
             []() {});
 
         fprintf(stderr, "串流已连接(Ctrl-C 停止)\n");
@@ -305,6 +358,11 @@ static int runWatch(const std::string& host, const WatchOptions& opt)
         fprintf(stderr, "共收到 %llu 包 / %llu 字节,用时 %.2f 秒\n",
                 (unsigned long long)packets.load(),
                 (unsigned long long)bytes.load(), secs);
+        if (wantAudio) {
+            fprintf(stderr, "共写出音频 %llu 字节\n",
+                    (unsigned long long)audio.bytes.load());
+            audio.closeFile();
+        }
         if (writeErr) {
             fprintf(stderr, "写出错(输出被关闭?)\n");
             return 1;
@@ -334,7 +392,7 @@ static int runWatch(const std::string& host, const WatchOptions& opt)
             }
             dec.feed(d, l);
         },
-        [](const uint8_t*, uint32_t) {},
+        [&](const uint8_t* d, uint32_t l) { audio.writeBytes(d, l); },
         []() {});
 
     fprintf(stderr, "串流已连接(Ctrl-C 停止)\n");
@@ -402,6 +460,10 @@ static int runWatch(const std::string& host, const WatchOptions& opt)
             fflush(stdout);
         }
 
+        if (wantAudio && !audio.gate.load(std::memory_order_acquire)) {
+            /* 首帧视频写入后再放行音频，避免音画起点错位。 */
+            audio.gate.store(true, std::memory_order_release);
+        }
         emitted++;
         outBytes += jpg.size();
         if (opt.once) break;
@@ -416,6 +478,11 @@ static int runWatch(const std::string& host, const WatchOptions& opt)
     const double secs = (double)(nowMsMono() - t0) / 1000.0;
     fprintf(stderr, "共输出 %llu 帧 / %llu 字节,用时 %.2f 秒\n",
             (unsigned long long)emitted, (unsigned long long)outBytes, secs);
+    if (wantAudio) {
+        fprintf(stderr, "共写出音频 %llu 字节\n",
+                (unsigned long long)audio.bytes.load());
+        audio.closeFile();
+    }
     if (writeErr) return 1;
     if (dropped) {
         fprintf(stderr, "串流连接已断开\n");
@@ -724,6 +791,8 @@ int main(int argc, char** argv)
             else if (a == "--once") o.once = true;
             else if (a == "--out" && i + 1 < argc) o.outPath = argv[++i];
             else if (a.rfind("--out=", 0) == 0) o.outPath = a.substr(6);
+            else if (a == "--audio" && i + 1 < argc) o.audioPath = argv[++i];
+            else if (a.rfind("--audio=", 0) == 0) o.audioPath = a.substr(8);
             else if (a == "--fps" && i + 1 < argc) o.fps = atoi(argv[++i]);
             else if (a.rfind("--fps=", 0) == 0) o.fps = atoi(a.c_str() + 6);
             else if (a == "--quality" && i + 1 < argc) o.quality = atoi(argv[++i]);
