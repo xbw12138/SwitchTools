@@ -66,6 +66,7 @@ target_link_libraries(swlink PRIVATE
 # CLI 因此只依赖 libusb,FFmpeg 与 SDL2 是 App 的事
 add_executable(swlink-cli
     src/cli.cpp
+    src/serve.cpp
     src/usb_link.cpp
     src/net_link.cpp
     src/file_client.cpp

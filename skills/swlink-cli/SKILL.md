@@ -9,7 +9,9 @@ description: 通过 USB 或局域网读写 Switch SD 卡的命令行工具 swlin
 
 除了文件传输，1.5.0 起还能**注入按键**与**启动 NRO**，1.6.0 起支持**坐标点击**，
 1.7.0 修复了**摇杆方向与 Home/截图撞位**，1.8.0 补齐**长按、组合键、分步、摇杆模拟量
-与脚本**，并新增 **`who` 诊断**。按键注入与坐标点击是 Switch 应用自动化测试的基础。
+与脚本**，并新增 **`who` 诊断**，1.9.0 新增**常驻服务 `serve`**（注入类命令自动走
+Unix socket，省掉每条命令起进程的开销，并有配套的网页手柄 `scripts/pad-cli.py`）。
+按键注入与坐标点击是 Switch 应用自动化测试的基础。
 
 配套资源（与本文件同目录；仓库内位于 `skills/swlink-cli/`）：
 
@@ -97,6 +99,50 @@ cd switch && make                # 产物: switch/swlink.nsp
 | `launch <本地.nro> [参数]` | 推送 NRO 并请求设备加载。**实测 `envSetNextLoad` 返回 `0x1159`**，推送有效但启动仍需进 hbmenu —— 详见 `references/automation.md` |
 
 以上**只走文件通道，不开串流** —— 按键与画面完全解耦，可以在画面没连的时候注入。
+
+### 常驻服务：`serve`（1.9.0）
+
+每条 CLI 命令都要起一个进程（动态链接 + 初始化约 20ms）。交互式使用（拖摇杆、
+连点按键）时这个开销会让手感发黏。`serve` 把这些命令交给一个常驻进程：
+
+```sh
+# 终端 A:起常驻服务。--idle 秒数后无请求自动退出;--idle 0 表示不限时
+$CLI serve --idle 0
+
+# 终端 B:之后所有命令写法完全不变
+$CLI key a            # 输出与直连一模一样,只是不再起进程
+$CLI stick 16000 0
+$CLI who
+
+$CLI serve --stop     # 停止
+```
+
+工作原理与稳定性要点：
+
+- **注入类命令自动路由**：`key` / `keydown` / `keyup` / `stick` / `touch` / `who`
+  启动时先探测 `/tmp/swlink-<uid>-<目标>.sock`（目标是 `usb` 或 `host[:port]`），
+  连得上就走常驻服务，连不上就**自动回落直连**——没起服务也能用，只是慢约 20ms
+- **不常驻设备连接**：设备端文件服务一次只服务一个客户端（`net_server.c` 顺序
+  `accept`），常驻握着会把 App 和其它 CLI 命令全挡住。所以 `serve` 每条请求自己
+  开一次设备 link、用完立刻关——对外独占时长和一条普通 CLI 命令相同
+- 服务内用一把互斥锁串行执行（设备本来也只能一次服务一个请求）
+- 空闲超时（默认 300s）自动退出；`serve --stop` 主动停；已有实例时再启动会拒绝
+  而不会抢；死 socket 自动清理重建
+- **设备端零改动**：不换 sysmodule、不用重启主机、协议不变
+
+### 网页手柄：`scripts/pad-cli.py`
+
+仓库里带一个演示用网页手柄（[scripts/pad-cli.py](../scripts/pad-cli.py)，纯标准库）：
+
+```sh
+swlink-cli --host 192.168.31.164 serve --idle 0     # 先起常驻服务(推荐)
+python3 scripts/pad-cli.py --host 192.168.31.164    # 浏览器自动打开 127.0.0.1:8765
+```
+
+每个交互都发给 `swlink-cli serve`：摇杆帽本地立刻跟手、按钮按下立刻亮，
+服务端队列**只保留最新一个摇杆值**（旧值丢弃）再用 `stick` 发出。右上角显示
+`serve/直连 · 队列 N · 上次 xx ms`。它说明了为什么 App 手感丝滑：本地立刻反馈 +
+后台发送 + 值变了才发 + 旧值丢弃。没起 `serve` 时它会回落到「每次起一个 CLI 进程」。
 
 ### 按键脚本语法
 
@@ -302,6 +348,12 @@ $CLI auto "hold:stickl-right, a, wait:300" --for 10
 # 注入成功但应用没反应 -> 查手柄坐在哪一格
 $CLI who
 
+# 常驻服务:交互式连续注入更快(省掉每条命令起进程)
+$CLI serve --idle 0 &
+$CLI key a
+$CLI stick 16000 0
+$CLI serve --stop
+
 # 拉日志排查
 $CLI get /SwLink.log /tmp/swlink.log
 ```
@@ -355,6 +407,9 @@ md5 -q /tmp/t.bin /tmp/t2.bin                              # 两行必须相同
 | 传输后所有命令都不通 | 端点被打废，拔插 USB 线或重启主机 |
 | 锁屏唤醒后设备消失/连不上 | 唤醒后监听 socket 会失效，设备端 200ms 后自动重建；等 1~2 秒重试，日志出现 `TCP accept 异常 errno` 后跟 `TCP 监听` 即正常 |
 | 开机后 SD 卡上没有 `SwLink.log` | sysmodule 未加载（多因 NPDM 能力声明被固件拒绝）；换 1.1.0 及以后的包 |
+| `已有 serve 在运行(...)` | 同一目标已有一个常驻服务。用现成的即可，或先 `$CLI serve --stop` |
+| 命令变慢约 20ms | 常驻服务已退出（默认空闲 300s 自动退）→ 自动回落直连。需要时重新 `$CLI serve --idle 0` |
+| 只有注入类命令走 serve | `ls/get/put/act/auto` 等仍直连（设计如此），不要指望它们经过服务 |
 
 细节与逐步排查见 `references/troubleshooting.md`。
 
@@ -365,4 +420,6 @@ md5 -q /tmp/t.bin /tmp/t2.bin                              # 两行必须相同
 - 删改远端文件前先 `ls` 确认；`rm --dir` 递归删除不可恢复
 - 单块写入上限与 4KB 对齐等固件侧约束见 `references/protocol.md`
 - sysmodule 改动必须**重启主机**才生效，回主菜单不够
+- `serve` 只驻留在 Mac 本机，**不常驻设备连接**（设备端文件服务一次只服务一个客户端）；
+  不要把它改成「一直握着设备」——那会挡住 App 和别的 CLI 命令
 - sysmodule 内**禁堆**，日志不要用 `%llu`（会拉进 newlib 的 malloc 路径并卡死文件线程），pid 一律手写十六进制

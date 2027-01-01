@@ -137,7 +137,14 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 ./build/swlink-cli df                          # SD 卡容量
 ```
 
-**自动化操作**(3 条,让脚本代替手点 Switch):
+**自动化操作**(让脚本代替手点 Switch):
+
+```sh
+# 常驻服务:注入类命令(key/keydown/keyup/stick/touch/who)自动走 Unix socket,
+# 省掉每条命令起进程的 ~20ms;没起服务时自动回落直连,写法完全不变
+./build/swlink-cli serve --idle 0          # --idle 秒后自动退出,0 不限时
+./build/swlink-cli serve --stop            # 停止
+```
 
 ```sh
 # 按键注入:注入到前台应用,逗号可组合
@@ -168,8 +175,19 @@ cd mac && cmake --build build -j        # 产物:mac/build/swlink-cli
 - **CLI 与 sysmodule 必须一起升级**:1.7.0 起 `home`/`capture` 改用独立协议位
   (bit24/25),旧版 CLI 配新版 sysmodule 会让 `capture` 变成摇杆下推
 
-> 三条自动化能力**只有 CLI 入口**,SwLink.app 图形界面没有对应按钮。
+> 自动化能力**只有 CLI 入口**,SwLink.app 图形界面没有对应按钮。
 > 完整按键表与验证脚本见 [skills/swlink-cli/](skills/swlink-cli/)。
+
+**网页手柄**(演示用,交互全部走 `swlink-cli serve`,纯标准库):
+
+```sh
+./build/swlink-cli --host 192.168.31.164 serve --idle 0 &
+python3 scripts/pad-cli.py --host 192.168.31.164     # 浏览器自动打开 127.0.0.1:8765
+```
+
+摇杆帽本地立刻跟手、按钮按下立刻亮,服务端队列只保留最新一个摇杆值再下发;右上角
+显示 `serve/直连 · 队列 N · 上次 xx ms`。它复刻了 App 的丝滑来源:本地立刻反馈 +
+后台发送 + 值变了才发 + 旧值丢弃。
 
 > swlink-cli 与 SwLink.app **不能同时占用设备**,使用前先退出 App(USB 接口是独占的)。
 
@@ -212,7 +230,9 @@ mac/                         macOS 客户端(CMake 工程)
   src/audio_output.cpp/.hpp  SDL 音频队列(积压 0.5s 丢旧,支持静音)
   src/file_client.cpp/.hpp   文件传输协议客户端(含 key/touch/launch 封装)
   src/cli.cpp                命令行工具:文件操作 + 按键/触摸注入 + NRO 启动
+  src/serve.cpp/.hpp         常驻服务:Unix socket 收注入命令,进程内复用 FileClient
   src/main.cpp               ImGui 界面(串流/文件/NRO 推送/帮助 四页)
+scripts/pad-cli.py           网页手柄演示:交互全部走 swlink-cli 常驻服务
   macos/Info.plist           App 包元信息
   macos/AppIcon.icns         应用图标
   scripts/bundle_app.sh      把依赖库打进 .app 并做本地签名

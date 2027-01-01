@@ -8,6 +8,7 @@
 #include "net_link.hpp"
 #include "file_client.hpp"
 #include "script.hpp"
+#include "serve.hpp"
 #include "../../protocol/swlink_protocol.h"
 
 #include <chrono>
@@ -53,6 +54,9 @@ static void usage()
         "  touch <x> <y>                注入坐标点击(屏幕像素坐标)\n"
         "        --save <路径>          点击后存一张截图到该路径\n"
         "        --norm                 把 x/y 当 0-1 归一化值(乘 1280x720)\n"
+        "  serve [--idle 秒]             常驻服务(Unix socket):注入命令自动走它,\n"
+        "                               省掉每条命令起进程的开销;--stop 停止,\n"
+        "                               默认空闲 300s 自动退;没起服务时自动回落直连\n"
         "  who                          枚举系统认到的手柄:每个的 buttons、\n"
         "                               两个摇杆、deviceType 与 interfaceType。\n"
         "                               查「注入成功但应用无反应」用 ——\n"
@@ -437,6 +441,47 @@ int main(int argc, char** argv)
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         usage();
         return 0;
+    }
+
+    /* 常驻服务:注入命令自动走 Unix socket,省掉每条命令起进程的 ~20ms。
+       没有服务时下面的 serveClientRequest 返回 -1,自动回落直连 */
+    if (cmd == "serve") {
+        bool stop = false;
+        int idleSec = 300;
+        for (int i = 2; i < argc; i++) {
+            const std::string a = argv[i];
+            if (a == "--stop") stop = true;
+            else if (a == "--idle" && i + 1 < argc) idleSec = atoi(argv[++i]);
+            else if (a.rfind("--idle=", 0) == 0) idleSec = atoi(a.c_str() + 7);
+        }
+        if (stop) {
+            if (serveStop(host, filePort)) { printf("已停止\n"); return 0; }
+            fprintf(stderr, "没有 serve 在运行\n");
+            return 1;
+        }
+        return serveMain(host, filePort, idleSec);
+    }
+
+    /* 注入类命令优先交给常驻服务 */
+    {
+        static const char* kRouted[] = { "key", "keydown", "keyup", "stick", "touch", "who" };
+        bool routed = false;
+        for (const char* r : kRouted)
+            if (cmd == r) { routed = true; break; }
+        if (routed) {
+            std::string line = cmd;
+            for (int i = 2; i < argc; i++) { line += ' '; line += argv[i]; }
+            std::string resp;
+            const int rc = serveClientRequest(host, filePort, line, resp);
+            if (rc >= 0) {
+                FILE* f = (rc == 0) ? stdout : stderr;
+                if (!resp.empty()) {
+                    fwrite(resp.data(), 1, resp.size(), f);
+                    if (resp.back() != '\n') fputc('\n', f);
+                }
+                return rc;
+            }
+        }
     }
 
     std::unique_ptr<Link> linkHolder;
