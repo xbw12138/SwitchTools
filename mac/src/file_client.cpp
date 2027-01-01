@@ -304,6 +304,35 @@ bool FileClient::touch(int x, int y)
     return request(SwlinkFt_Touch, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, {}, out);
 }
 
+bool FileClient::who(std::vector<PadSlot>& out)
+{
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> resp;
+    /* offset 传上限:默认最多 8 个 */
+    if (!request(SwlinkFt_Who, 8, 0, payload, resp)) return false;
+
+    out.clear();
+    if (resp.empty()) return true;
+    const int count = resp[0];
+    /* 设备端把每个手柄写成 buttons(8) + 左摇杆(8) + 右摇杆(8) +
+       deviceType/interfaceType(4),共 28 字节。注意第 0 字节是计数,
+       它覆盖了第一个手柄 buttons 的最低字节(respond 的同地址优化所致),
+       所以数据从 resp[1] 起 */
+    const size_t kSlotSize = 8 + 8 + 8 + 4;
+    size_t at = 1;
+    for (int i = 0; i < count && at + kSlotSize <= resp.size(); i++) {
+        PadSlot p = {};
+        memcpy(&p.buttons, resp.data() + at, sizeof(p.buttons));        at += 8;
+        memcpy(&p.analog_stick_l, resp.data() + at, sizeof(p.analog_stick_l)); at += 8;
+        memcpy(&p.analog_stick_r, resp.data() + at, sizeof(p.analog_stick_r)); at += 8;
+        p.deviceType        = resp[at];
+        p.npadInterfaceType = resp[at + 1];
+        at += 4;
+        out.push_back(p);
+    }
+    return true;
+}
+
 bool FileClient::stick(int lx, int ly, int rx, int ry, int mode)
 {
     /* 四个 s32 走 payload:header 的 offset 已被按键位掩码占满,塞不下 */

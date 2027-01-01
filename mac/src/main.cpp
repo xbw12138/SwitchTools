@@ -35,6 +35,7 @@
 #include "video_decoder.hpp"
 #include "audio_output.hpp"
 #include "file_client.hpp"
+#include "script.hpp"
 #include "../../protocol/swlink_protocol.h"
 
 /* ---------------- 配色 ---------------- */
@@ -908,6 +909,122 @@ static void sendTouch(int x, int y)
     }).detach();
 }
 
+/* 持续按住 / 释放。与 sendKey 同构,只是走 keyDown/keyUp ——
+   key 是 250ms 脉冲,打游戏移动/开火需要一直持有 */
+static void sendHold(uint64_t mask, bool down)
+{
+    FileClient* files = g_files;
+    if (!files) { setError("请先连接 Switch"); return; }
+    clearError();
+    g_injectBusy = true;
+
+    std::thread([files, mask, down]() {
+        std::lock_guard<std::mutex> lk(g_injectMutex);
+        const bool ok = down ? files->keyDown(mask) : files->keyUp(mask);
+        if (!ok)
+            setError(std::string(down ? "按下失败: " : "松开失败: ") + files->lastError());
+        g_injectBusy = false;
+    }).detach();
+}
+
+/* 摇杆模拟量。四个分量各 -32767..32767;y 轴向下为正(Switch 原始约定) */
+static void sendStick(int lx, int ly, int rx, int ry)
+{
+    FileClient* files = g_files;
+    if (!files) { setError("请先连接 Switch"); return; }
+    clearError();
+    g_injectBusy = true;
+
+    std::thread([files, lx, ly, rx, ry]() {
+        std::lock_guard<std::mutex> lk(g_injectMutex);
+        if (!files->stick(lx, ly, rx, ry))
+            setError(std::string("摇杆失败: ") + files->lastError());
+        g_injectBusy = false;
+    }).detach();
+}
+
+/* ---------------- 脚本执行 ----------------
+   语法与 CLI 的 act/auto 相同,由 script.cpp 的 parseAutoScript 解析。
+   执行放在后台线程:每步都要一次同步 IPC,留在 UI 线程会卡住 ImGui */
+
+static std::mutex g_scriptMutex;
+static bool g_autoRunning = false;
+static bool g_stopAuto = false;
+
+static uint64_t nowMsMono()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static void runSteps(FileClient* files, const std::vector<AutoStep>& steps, bool loop)
+{
+    std::lock_guard<std::mutex> lk(g_scriptMutex);
+    if (loop) { g_autoRunning = true; g_stopAuto = false; }
+
+    size_t idx = 0;
+    uint64_t nextAt = 0;
+    for (;;) {
+        if (loop) {
+            if (g_stopAuto) break;
+            if (nowMsMono() < nextAt) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+        } else if (idx >= steps.size()) {
+            break;
+        }
+
+        const AutoStep& st = steps[idx % steps.size()];
+        {
+            std::lock_guard<std::mutex> inj(g_injectMutex);
+            if (st.kind == 3) {
+                nextAt = nowMsMono() + (uint64_t)st.ms;
+            } else if (st.stick) {
+                if (!files->stick(st.lx, st.ly, st.rx, st.ry, st.kind))
+                    setError("摇杆失败: " + files->lastError());
+            } else {
+                const bool ok = st.kind == 1 ? files->keyDown(st.buttons)
+                                : st.kind == 2 ? files->keyUp(st.buttons)
+                                               : files->key(st.buttons);
+                if (!ok) setError("注入失败: " + files->lastError());
+            }
+        }
+        if (!loop) nextAt = 0;
+        else nextAt = nowMsMono() + 40;
+        idx++;
+        if (!loop && idx >= steps.size()) break;
+    }
+
+    if (loop) { g_autoRunning = false; g_stopAuto = false; }
+}
+
+static void runScript(const char* spec)
+{
+    FileClient* files = g_files;
+    if (!files) { setError("请先连接 Switch"); return; }
+    clearError();
+
+    std::vector<AutoStep> steps;
+    if (!parseAutoScript(spec, steps)) {
+        setError("脚本语法错误(项: 键 / hold:键 / rel:键 / wait:毫秒 / stick:lx×ly)");
+        return;
+    }
+    std::thread([files, steps]() { runSteps(files, steps, false); }).detach();
+}
+
+static void startAutoLoop(const char* spec)
+{
+    FileClient* files = g_files;
+    if (!files) { setError("请先连接 Switch"); return; }
+    if (g_autoRunning) return;
+    clearError();
+
+    std::vector<AutoStep> steps;
+    if (!parseAutoScript(spec, steps)) {
+        setError("脚本语法错误(项: 键 / hold:键 / rel:键 / wait:毫秒 / stick:lx×ly)");
+        return;
+    }
+    std::thread([files, steps]() { runSteps(files, steps, true); }).detach();
+}
+
 /* 画面上的鼠标坐标 -> Switch 屏幕像素。
    相册截图与掌机屏同为 1280x720、borealis 的 windowScale 也是 1,所以这里
    按「画面实际绘制的矩形」归一化后乘 1280x720,不依赖 child 尺寸 */
@@ -925,6 +1042,15 @@ static bool touchFromMouse(const ImVec2& o, const ImVec2& size, int* x, int* y)
 
 /* 按键按钮组。掌机模式下方向键被 borealis 映射为 None,导航实际靠摇杆方向,
    所以左/右摇杆四个方向一并给出(走模拟量通道) */
+
+/* 摇杆方向 -> (lx,ly,rx,ry)。八方向只写满量程,轻推要走下面的模拟量档 */
+struct StickVec { int lx, ly, rx, ry; };
+
+static void drawHoldRow(const char* caption, const KeyBtn* items, int count,
+                        bool* held, float bw, float bh, float gap);
+static void drawStickButtons(float gap);
+static void drawScriptRow();
+
 static void drawKeyButtons()
 {
     struct Row { const char* caption; const KeyBtn* items; int count; };
@@ -955,6 +1081,9 @@ static void drawKeyButtons()
         {"开始/选择", kSystem,  4},
     };
 
+    /* 长按组的按住状态,跨帧保持 */
+    static bool heldFaces[4], heldDpad[4], heldShoulder[4], heldStickL[4], heldStickR[4];
+
     const float bw = 62.0f, bh = 30.0f, gap = 6.0f;
 
     for (const Row& row : rows) {
@@ -967,6 +1096,124 @@ static void drawKeyButtons()
                 sendKey(row.items[i].mask);
         }
     }
+
+    ImGui::Spacing();
+    drawHoldRow("动作键",   kFaces,    4, heldFaces,    bw, bh, gap);
+    drawHoldRow("方向键",   kDpad,     4, heldDpad,     bw, bh, gap);
+    drawHoldRow("肩键扳机", kShoulder, 4, heldShoulder, bw, bh, gap);
+    drawHoldRow("左摇杆",   kStickL,   4, heldStickL,   bw, bh, gap);
+    drawHoldRow("右摇杆",   kStickR,   4, heldStickR,   bw, bh, gap);
+    drawStickButtons(gap);
+    drawScriptRow();
+}
+
+/* 长按组:鼠标按下去就 keyDown,松开就 keyUp。
+   用 ImGui::ButtonBehavior 而非 Button —— Button 只在抬起瞬间返回 true,
+   拿不到「按住中」这个状态,而打游戏要的正是持续持有。
+   每个按钮的按住状态跨帧保持,所以松手前一直在 keyDown 之后 */
+static void drawHoldRow(const char* caption, const KeyBtn* items, int count,
+                        bool* held, float bw, float bh, float gap)
+{
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 2);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(COL_TEXT_FAINT), "长按 %s", caption);
+    ImGui::SameLine(0, 12);
+
+    for (int i = 0; i < count; i++) {
+        if (i > 0) ImGui::SameLine(0, gap);
+
+        /* 按住中的标签加前缀,肉眼能看出哪些键正被持有 */
+        char label[24];
+        snprintf(label, sizeof(label), "%s%s", held[i] ? "●" : "", items[i].label);
+
+        const bool clicked = ImGui::Button(label, ImVec2(bw, bh));
+        if (clicked && !held[i]) {
+            /* 点下 -> 按住。之后一直持有,直到再点一下松手。
+               不用 IsMouseDown 判松手:那要求鼠标一直按在按钮上,
+               而人手会移开,移开就等于意外松开 */
+            sendHold(items[i].mask, true);
+            held[i] = true;
+        } else if (clicked && held[i]) {
+            sendHold(items[i].mask, false);
+            held[i] = false;
+        }
+    }
+}
+
+/* 摇杆模拟量组。八方向键只会写满量程,等于永远在冲刺 ——
+   马里奥这类靠摇杆幅度控速的游戏走不了细步,故另给轻推/半推两档 */
+static void drawStickButtons(float gap)
+{
+    struct Item { const char* label; StickVec v; };
+
+    /* 满量程 32767,轻推约 1/3,半推约 2/3 */
+    static const Item kL[] = {
+        { "轻←", { -11000, 0, 0, 0 } },
+        { "轻→", {  11000, 0, 0, 0 } },
+        { "轻↑", { 0, 11000, 0, 0 } },
+        { "轻↓", { 0, -11000, 0, 0 } },
+    };
+    static const Item kH[] = {
+        { "半←", { -22000, 0, 0, 0 } },
+        { "半→", {  22000, 0, 0, 0 } },
+        { "半↑", { 0, 22000, 0, 0 } },
+        { "半↓", { 0, -22000, 0, 0 } },
+    };
+    /* 双摇杆组合:左推右推,测的是两个摇杆同时写 */
+    static const Item kBoth[] = {
+        { "L轻→R推", { 11000, 0, 0, 32767 } },
+        { "归零",    { 0, 0, 0, 0 } },
+    };
+
+    const float bw = 62.0f, bh = 30.0f;
+    const struct { const char* caption; const Item* items; int count; } groups[] = {
+        { "轻推", kL,   4 },
+        { "半推", kH,   4 },
+        { "组合", kBoth, 2 },
+    };
+
+    for (const auto& g : groups) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 2);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(COL_TEXT_FAINT), "%s", g.caption);
+        ImGui::SameLine(0, 12);
+        for (int i = 0; i < g.count; i++) {
+            if (i > 0) ImGui::SameLine(0, gap);
+            if (ImGui::Button(g.items[i].label, ImVec2(bw, bh)))
+                sendStick(g.items[i].v.lx, g.items[i].v.ly,
+                          g.items[i].v.rx, g.items[i].v.ry);
+        }
+    }
+}
+
+/* 脚本输入区:手打一条脚本,点「执行」跑一遍。
+   语法与 CLI 的 act 完全相同(同一份 parseAutoScript):
+     <键>          脉冲
+     hold:<键>     持续按住
+     rel:<键>      释放
+     wait:<毫秒>   等待
+     stick:lx×ly   摇杆模拟量(可套在 hold:/rel: 上)
+   auto(循环)不在这里做 —— 它要一直跑,放 UI 里得占一个线程与停止按钮,
+   而 CLI 一行就能做到。App 只给「跑一遍」这种看得见的操作 */
+static char g_scriptBuf[256] = "hold:stick:16000x0, a, wait:400";
+
+static void drawScriptRow()
+{
+    ImGui::Spacing();
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(COL_TEXT_FAINT), "脚本");
+    ImGui::SameLine(0, 12);
+    ImGui::SetNextItemWidth(430);
+    ImGui::InputTextWithHint("##script",
+        "如 hold:stick:16000x0, a, wait:400  或  down,a",
+        g_scriptBuf, sizeof(g_scriptBuf));
+    ImGui::SameLine(0, 8);
+    if (ImGui::Button("执行", ImVec2(62, 30)) && g_scriptBuf[0])
+        runScript(g_scriptBuf);
+
+    ImGui::SameLine(0, 8);
+    if (ImGui::Button("循环", ImVec2(62, 30)) && g_scriptBuf[0])
+        startAutoLoop(g_scriptBuf);
+    ImGui::SameLine(0, 8);
+    if (ImGui::Button(g_autoRunning ? "停止" : "—", ImVec2(62, 30)))
+        g_stopAuto = true;
 }
 
 /* ---------------- 独立串流窗口 ---------------- */
@@ -1119,9 +1366,11 @@ static void drawStreamPage(SDL_Renderer* renderer)
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float errH = err.empty() ? 0.0f : 34.0f;
 
-    /* 按键区:画面下方一条,串流时可直接点。六组按钮各占一行,按 34px 行高
-       预留(30px 按钮 + 4px 间距),窗口太窄时 child 会出纵向滚动 */
-    const float keysH = g_connected ? (6 * 34.0f + 16.0f) : 0.0f;
+    /* 按键区:画面下方一条,串流时可直接点。
+       九组按钮(脉冲 6 组 + 长按 5 组 + 摇杆 3 组)外加一行脚本输入,
+       各按 34px 行高预留(30px 按钮 + 4px 间距),
+       窗口太窄时 child 会出纵向滚动 */
+    const float keysH = g_connected ? (14 * 34.0f + 36.0f) : 0.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::BeginChild("##video", ImVec2(0, avail.y - errH - keysH), true,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);

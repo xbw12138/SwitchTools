@@ -46,6 +46,18 @@ public:
     /* 摇杆模拟量:四个分量各 -32767..32767,mode 同 key/keyDown/keyUp。
        八方向名(stickl-right)只会写满量程,轻推慢走要走这个 */
     bool stick(int lx, int ly, int rx, int ry, int mode = 0);
+
+    /* 系统认到的一个手柄的输入状态 */
+    struct PadSlot {
+        uint64_t buttons;
+        struct { int32_t x, y; } analog_stick_l, analog_stick_r;
+        uint8_t deviceType;         ///< HidDeviceType:虚拟手柄应为 FullKey3(20)
+        uint8_t npadInterfaceType;  ///< 1=Bluetooth 2=Rail 3=USB;只有 Rail 与现有手柄合并
+    };
+    /* 诊断:枚举系统认到的手柄。
+       查「注入后真手柄失效」用 —— 关键不是身份而是「有几个」:
+       虚拟手柄挂上去后如果多出一个,说明它是独立手柄,会占玩家位 */
+    bool who(std::vector<PadSlot>& out);
     /* 启动 nro:envSetNextLoad 写「下一次加载」提示,由 loader 消费 */
     bool launch(const std::string& remotePath, const std::string& args);
 

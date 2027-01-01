@@ -28,6 +28,7 @@ add_executable(swlink
     src/video_decoder.cpp
     src/audio_output.cpp
     src/file_client.cpp
+    src/script.cpp
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp
@@ -68,6 +69,7 @@ add_executable(swlink-cli
     src/usb_link.cpp
     src/net_link.cpp
     src/file_client.cpp
+    src/script.cpp
 )
 
 target_include_directories(swlink-cli PRIVATE
