@@ -82,20 +82,33 @@ static size_t writeAll(FileSession* s, const void* data, size_t size)
 {
     const u8* p = (const u8*)data;
     size_t sent = 0;
+    int stalls = 0;   /* 连续 EAGAIN 次数,见下方注释 */
 
     while (sent < size) {
         if (s->fd >= 0) {
-            /* TCP: 发送超时由 SO_SNDTIMEO 控制,失败即视为连接断开 */
+            /* TCP: 发送超时由 SO_SNDTIMEO 控制(3s),超时即视为连接断开 */
             ssize_t n = send(s->fd, p + sent, size - sent, 0);
             if (n > 0) {
                 sent += (size_t)n;
                 continue;
             }
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            if (n < 0 && errno == EINTR) {
                 if (!g_fileRunning) return 0;
                 continue;
             }
-            return 0;
+            /* EAGAIN/EWOULDBLOCK:发送缓冲满。原实现直接 continue 重试,
+               而缓冲不会因为立刻重试就腾空 —— 于是死转,响应永远发不出去,
+               客户端干等 30s 报「接收响应头超时」。表现是按键、ls、get
+               全线超时,但设备端日志里明明写了「注入按键」。
+               睡一拍再试,并限死重试次数:对端真的不收了(客户端已放弃或
+               连接半死)就返回 0 让上层关掉这条连接,而不是永远转下去 */
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (!g_fileRunning) return 0;
+                if (++stalls > 25) return 0;   /* 最多等 500ms */
+                svcSleepThread(2E+7L);         /* 20ms */
+                continue;
+            }
+            if (n > 0) stalls = 0;             /* 又发出去了,重置计数 */
         }
 
         u32 want = (u32)(size - sent);
