@@ -679,6 +679,76 @@ static u32 handleExit(FileSession* s, SwlinkFtHeader* resp, u32 sysKey)
     return respond(s, resp, NULL, 0) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
 }
 
+/* 诊断:枚举系统当前认到的手柄,看虚拟手柄坐在哪一格。
+   两条弯路记在这里,免得后人重走:
+     · hid 的 hidGetNpadStyleSet -> 恒返回 0。sysmodule 是
+       AppletType_None,没有 applet 会话,hid 这套看不见任何手柄
+     · hiddbgGetAbstractedPadHandles -> 0x4b59。它标着
+       Only available with [5.0.0-8.1.0],当前固件已不实现
+   DumpHdlsStates 是 7.0.0+ 且回传「所有」手柄状态(含虚拟的),故用它 */
+static u32 handleWho(FileSession* s, SwlinkFtHeader* resp, u32 limit)
+{
+    if (limit == 0 || limit > 16) limit = 8;
+    if (!injectHiddbg()) return SWLINK_FT_ERR_UNSUPPORTED;
+
+    /* DumpHdlsStates 要有效的 work session,而没人按键过时 g_hdlsSession
+       还是 {0},直接调会得 0x1159(NotFound) —— 与
+       appletPerformSystemButtonPressingIfInFocus 同一个错,都源于
+       sysmodule 没有会话上下文。故先确保挂上虚拟手柄 */
+    injectLock();
+    if (!g_hdlsAttached) {
+        Result a = hdlsAttachFullKey();
+        if (R_FAILED(a)) {
+            sdLogRc("who 挂载失败", a);
+            injectUnlock();
+            return mapError(a);
+        }
+    }
+
+    HiddbgHdlsStateList list = { 0 };
+    list.total_entries = (s32)limit;
+    Result rc = hiddbgDumpHdlsStates(g_hdlsSession, &list);
+    injectUnlock();
+    if (R_FAILED(rc)) {
+        sdLogRc("DumpHdlsStates", rc);
+        return mapError(rc);
+    }
+
+    /* 响应直接写进共享缓冲的 payload 区,省一次拷贝。
+       每个手柄回传 buttons + 两个摇杆 + deviceType + interfaceType:
+       后两个是诊断的关键 —— 虚拟手柄挂的是 FullKey3 + Bluetooth,
+       而 libnx 注释写明只有 Rail 才与现有手柄合并,其余都是独立手柄。
+       独立手柄会占一个玩家位,可能坐在应用没扫到的那一格上,
+       表现为「注入返回成功但前台应用毫无反应」 */
+    u8* out = s->buf + sizeof(SwlinkFtHeader);
+
+    /* 计数单独占第一个字节,数据从 out+1 起。
+       别把计数压在 out[0] 之后的数据里:respond 有「payload 与 buf 同地址
+       就不拷贝」的优化,而这里 payload 起点恰好就是 out,优化生效 —— 于是
+       *out = count 直接覆盖第 0 个手柄 buttons 的最低字节,客户端整条解析
+       跟着错一格(buttons 被读成摇杆、deviceType 读成 0)。真机实测过:
+       错位时 who 打印出 R(0,0x2000000),那是 buttons 的 Capture 位
+       串进了摇杆字段 */
+    u8* w = out + 1;
+    for (s32 i = 0; i < list.total_entries; i++) {
+        const HiddbgHdlsState* st = &list.entries[i].state;
+        memcpy(w, &st->buttons, sizeof(st->buttons));   w += sizeof(st->buttons);
+        memcpy(w, &st->analog_stick_l, sizeof(st->analog_stick_l));
+        w += sizeof(st->analog_stick_l);
+        memcpy(w, &st->analog_stick_r, sizeof(st->analog_stick_r));
+        w += sizeof(st->analog_stick_r);
+        const HiddbgHdlsDeviceInfo* dev = &list.entries[i].device;
+        *w++ = dev->deviceType;
+        *w++ = dev->npadInterfaceType;
+        *w++ = 0;
+        *w++ = 0;
+    }
+
+    *out = (u8)list.total_entries;
+    ftLog("who: %d 个手柄", (int)list.total_entries);
+    return respond(s, resp, out, (u32)(w - out)) ? SWLINK_FT_OK : SWLINK_FT_ERR_IO;
+}
+
 /* 坐标触摸:x/y 走 header 的 offset/size 字段(均为 u64,s32 范围够用)。
    hiddbg 的 TouchScreen AutoPilot 只写一次共享内存,不需要 HDLS 那套显式挂载,
    所以比 handleKey 简单得多。语义与按键同构:先送 Start,睡一拍让应用 padUpdate
@@ -868,6 +938,9 @@ static bool handleOne(FileSession* s)
         err = handleStick(s, &resp, (u32)req.size, v[0], v[1], v[2], v[3]);
         break;
     }
+    case SwlinkFt_Who:
+        err = handleWho(s, &resp, (u32)req.offset);
+        break;
     case SwlinkFt_Exit:
         err = handleExit(s, &resp, (u32)req.offset);
         break;

@@ -132,6 +132,10 @@ typedef enum {
                             payload: [s32 lx][s32 ly][s32 rx][s32 ry]。
                             与 Key 分开是因为 Key 的 offset 已被位掩码占满,
                             四个 s32 塞不进去 */
+    SwlinkFt_Who    = 14,/* 诊断:枚举各玩家位上的手柄。offset = 上限(默认 8),
+                            响应 payload: [u8 count] 后接 count 组,每组 28 字节
+                            [u64 buttons][s32 stick_l.x/y][s32 stick_r.x/y]
+                            [u8 deviceType][u8 npadInterfaceType][u8 pad x2] */
 } SwlinkFtCmd;
 
 /* SwlinkFt_Key 的按键位掩码。这里是「意图位」,设备端不再原样透传给 hiddbg:
