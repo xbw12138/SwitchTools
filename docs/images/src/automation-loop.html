@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1200px; height: 432px;
+    background-image:
+      radial-gradient(600px 300px at 10% 0%, rgba(52,211,153,.12), transparent 60%),
+      radial-gradient(640px 320px at 90% 10%, rgba(34,211,238,.13), transparent 60%),
+      linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+    background-color: #0a0f1c;
+    background-size: auto, auto, 28px 28px, 28px 28px;
+    font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif;
+    color: #e6edf7;
+  }
+  .canvas { padding: 30px 36px 26px; display: flex; flex-direction: column; height: 100%; }
+  header { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 18px; }
+  .pill {
+    display: inline-block; font: 600 10.5px/1 "SF Mono", Menlo, monospace; letter-spacing: .16em;
+    color: #34d399; background: rgba(52,211,153,.10); border: 1px solid rgba(52,211,153,.35);
+    padding: 6px 10px; border-radius: 999px; margin-bottom: 10px;
+  }
+  h1 { font-size: 25px; font-weight: 700; }
+  h1 em { font-style: normal; background: linear-gradient(90deg,#34d399,#22d3ee); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .meta { font: 11.5px/1.5 "SF Mono", Menlo, monospace; color: #7c8aa5; text-align: right; }
+
+  .flow { display: grid; grid-template-columns: 1fr 34px 1fr 34px 1fr 34px 1fr; align-items: stretch; }
+  .step {
+    border-radius: 14px; padding: 14px 14px 12px; background: rgba(255,255,255,.045);
+    border: 1px solid rgba(255,255,255,.11); display: flex; flex-direction: column; gap: 6px;
+  }
+  .step .no { font: 700 10.5px/1 "SF Mono", Menlo, monospace; color: #22d3ee; letter-spacing: .12em; }
+  .step h3 { font-size: 15.5px; font-weight: 700; }
+  .step p { font-size: 11.5px; line-height: 1.55; color: #94a3b8; }
+  .step code {
+    display: block; font: 11px/1.5 "SF Mono", Menlo, monospace; color: #bfe9ff;
+    background: rgba(0,0,0,.30); border: 1px solid rgba(255,255,255,.08);
+    border-radius: 8px; padding: 6px 8px; margin-top: 2px; word-break: break-all;
+  }
+  .step.a { border-color: rgba(34,211,238,.4); background: rgba(34,211,238,.07); }
+  .step.b { border-color: rgba(167,139,250,.4); background: rgba(167,139,250,.07); }
+  .step.c { border-color: rgba(52,211,153,.4); background: rgba(52,211,153,.07); }
+  .step.d { border-color: rgba(251,191,36,.38); background: rgba(251,191,36,.06); }
+  .step.a .no { color:#22d3ee; } .step.b .no { color:#a78bfa; } .step.c .no { color:#34d399; } .step.d .no { color:#fbbf24; }
+
+  .arrow { display: flex; align-items: center; justify-content: center; color: #5b6b86; font: 700 20px/1 "SF Mono", Menlo, monospace; }
+
+  .loop {
+    margin-top: 12px; display: flex; align-items: center; gap: 10px;
+    border: 1px dashed rgba(255,255,255,.16); border-radius: 12px; padding: 10px 14px;
+    background: rgba(255,255,255,.02);
+  }
+  .loop .sym { font: 700 16px/1 "SF Mono", Menlo, monospace; color: #22d3ee; }
+  .loop .txt { font-size: 12px; color: #94a3b8; }
+  .loop .txt b { color: #e6edf7; font-weight: 600; }
+
+  footer { margin-top: auto; display: flex; gap: 10px; align-items: center; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.07); }
+  footer .k { font: 600 10.5px/1 "SF Mono", Menlo, monospace; color: #34d399; border: 1px solid rgba(52,211,153,.3); padding: 5px 8px; border-radius: 6px; background: rgba(52,211,153,.07); }
+  footer .t { font-size: 11.5px; color: #7c8aa5; }
+</style>
+</head>
+<body>
+  <div class="canvas">
+    <header>
+      <div>
+        <div class="pill">USAGE PATTERN</div>
+        <h1>用 watch + serve 拼出<em>自动化闭环</em></h1>
+      </div>
+      <div class="meta">SwLink 只提供两端：取帧与注入<br>决策在外部（脚本 / LLM / 人）· 不需要 SwLink.app</div>
+    </header>
+
+    <div class="flow">
+      <div class="step a">
+        <div class="no">STEP 01 · 取帧</div>
+        <h3>watch 拿一张画面</h3>
+        <p>12345 视频流 → FFmpeg 解码 → JPEG 原子覆盖到文件</p>
+        <code>swlink-cli watch --once --out /tmp/f.jpg</code>
+      </div>
+      <div class="arrow">▶</div>
+      <div class="step b">
+        <div class="no">STEP 02 · 外部</div>
+        <h3>不属于 SwLink</h3>
+        <p>你的脚本 / LLM / 人读 /tmp/f.jpg，决定下一步按键与坐标</p>
+        <code>── 你的代码：读图 → 出决策 ──</code>
+      </div>
+      <div class="arrow">▶</div>
+      <div class="step c">
+        <div class="no">STEP 03 · 注入</div>
+        <h3>经 serve 常驻下发</h3>
+        <p>key / state / touch 走 Unix socket，省掉每条命令起进程</p>
+        <code>swlink-cli state a 16000 0</code>
+      </div>
+      <div class="arrow">▶</div>
+      <div class="step d">
+        <div class="no">STEP 04 · 生效</div>
+        <h3>hiddbg → 前台应用</h3>
+        <p>sysmodule 写 HID 状态，前台游戏/应用立刻响应；5 秒无输入自动归零</p>
+        <code>serve --idle 0 &amp;  # 常驻</code>
+      </div>
+    </div>
+
+    <div class="loop">
+      <div class="sym">↺</div>
+      <div class="txt"><b>组合用法</b>：每轮 300–500 ms —— 取帧走 12345、注入走 12347，<b>互不阻塞</b>；循环由你的脚本驱动</div>
+      <div style="flex:1"></div>
+      <div class="txt">watch --fps 10 也可连续拉最新帧</div>
+    </div>
+
+    <footer>
+      <div class="k">可并行</div>
+      <div class="t">watch（12345）与 serve（12347）同一台 Switch 上可同时使用；5s 看门狗兜底断网/崩溃</div>
+      <div style="flex:1"></div>
+      <div class="t">SwLink · swlink-cli</div>
+    </footer>
+  </div>
+</body>
+</html>

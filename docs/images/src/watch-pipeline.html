@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1200px; height: 332px;
+    background-image:
+      radial-gradient(560px 280px at 8% 0%, rgba(167,139,250,.13), transparent 60%),
+      radial-gradient(620px 300px at 92% 10%, rgba(34,211,238,.13), transparent 60%),
+      linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+    background-color: #0a0f1c;
+    background-size: auto, auto, 28px 28px, 28px 28px;
+    font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif;
+    color: #e6edf7;
+  }
+  .canvas { padding: 28px 36px 22px; display: flex; flex-direction: column; height: 100%; }
+  header { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 16px; }
+  .pill {
+    display: inline-block; font: 600 10.5px/1 "SF Mono", Menlo, monospace; letter-spacing: .16em;
+    color: #a78bfa; background: rgba(167,139,250,.10); border: 1px solid rgba(167,139,250,.35);
+    padding: 6px 10px; border-radius: 999px; margin-bottom: 10px;
+  }
+  h1 { font-size: 24px; font-weight: 700; }
+  h1 em { font-style: normal; background: linear-gradient(90deg,#a78bfa,#22d3ee); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .meta { font: 11.5px/1.5 "SF Mono", Menlo, monospace; color: #7c8aa5; text-align: right; }
+
+  .pipe { display: grid; grid-template-columns: 1fr 28px 1fr 28px 1fr 28px 1fr 28px 1.25fr; align-items: stretch; }
+  .node {
+    border-radius: 12px; padding: 12px 12px 11px; background: rgba(255,255,255,.045);
+    border: 1px solid rgba(255,255,255,.11); display: flex; flex-direction: column; gap: 4px;
+  }
+  .node b { font: 600 12.5px/1.3 "SF Mono", Menlo, monospace; }
+  .node span { font-size: 10.8px; line-height: 1.45; color: #8b9ab5; }
+  .node.t { border-color: rgba(34,211,238,.42); background: rgba(34,211,238,.07); }
+  .node.p { border-color: rgba(167,139,250,.42); background: rgba(167,139,250,.07); }
+  .node.g { border-color: rgba(52,211,153,.42); background: rgba(52,211,153,.07); }
+  .node.o { border-color: rgba(251,191,36,.4); background: rgba(251,191,36,.06); }
+  .arr { display: flex; align-items: center; justify-content: center; color: #5b6b86; font: 700 16px/1 "SF Mono", Menlo, monospace; }
+
+  .branch { margin-top: 12px; display: grid; grid-template-columns: 1fr 28px 1.4fr; align-items: stretch; }
+  .branch .node b { font-size: 12px; }
+
+  footer { margin-top: auto; display: flex; gap: 10px; align-items: center; padding-top: 10px; border-top: 1px solid rgba(255,255,255,.07); }
+  footer .k { font: 600 10.5px/1 "SF Mono", Menlo, monospace; color: #a78bfa; border: 1px solid rgba(167,139,250,.3); padding: 5px 8px; border-radius: 6px; background: rgba(167,139,250,.07); }
+  footer .t { font-size: 11.5px; color: #7c8aa5; }
+</style>
+</head>
+<body>
+  <div class="canvas">
+    <header>
+      <div>
+        <div class="pill">WATCH PIPELINE</div>
+        <h1>watch：把 720p 流变成<em>一张能读的 JPEG</em></h1>
+      </div>
+      <div class="meta">swlink-cli watch --out /tmp/live.jpg<br>--fps 10 · --quality 80 · --once · --raw</div>
+    </header>
+
+    <div class="pipe">
+      <div class="node t"><b>12345 视频流</b><span>18B 头 + H.264 负载</span></div>
+      <div class="arr">→</div>
+      <div class="node t"><b>stream_client</b><span>拆包 · 丢掉过期旧帧</span></div>
+      <div class="arr">→</div>
+      <div class="node p"><b>h264_decoder</b><span>FFmpeg 解码 YUV420P</span></div>
+      <div class="arr">→</div>
+      <div class="node p"><b>swscale + MJPEG</b><span>缩放 · JPEG 编码</span></div>
+      <div class="arr">→</div>
+      <div class="node g"><b>原子覆盖 /tmp/live.jpg</b><span>Agent 永远读到完整最新帧</span></div>
+    </div>
+
+    <div class="branch">
+      <div class="node o" style="grid-column: 1 / span 2;"><b>分支：--raw</b><span>不编码，直接输出 H.264 Annex-B 原始流（接管道/存档/自解码）</span></div>
+      <div class="arr" style="grid-column: 3;">→</div>
+      <div class="node o" style="grid-column: 4 / span 2;"><b>--out 不填</b><span>写 stdout：[u32 小端长度][JPEG] 帧流；--once 输出单张 JPEG</span></div>
+    </div>
+
+    <footer>
+      <div class="k">注意</div>
+      <div class="t">watch 只占串流通道 12345（与 SwLink.app 二选一）；文件通道 12347 与 serve 不受影响</div>
+      <div style="flex:1"></div>
+      <div class="t">SwLink · swlink-cli watch</div>
+    </footer>
+  </div>
+</body>
+</html>

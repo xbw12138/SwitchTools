@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1200px; height: 640px;
+    background:
+      radial-gradient(600px 300px at 12% 0%, rgba(34,211,238,.14), transparent 60%),
+      radial-gradient(640px 320px at 92% 10%, rgba(167,139,250,.14), transparent 60%),
+      radial-gradient(520px 260px at 50% 110%, rgba(52,211,153,.08), transparent 60%),
+      #0a0f1c;
+    background-image:
+      radial-gradient(600px 300px at 12% 0%, rgba(34,211,238,.14), transparent 60%),
+      radial-gradient(640px 320px at 92% 10%, rgba(167,139,250,.14), transparent 60%),
+      linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+    background-size: auto, auto, 28px 28px, 28px 28px;
+    font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif;
+    color: #e6edf7;
+  }
+  .canvas { padding: 30px 36px 26px; display: flex; flex-direction: column; height: 100%; }
+  header { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 18px; }
+  .pill {
+    display: inline-block; font: 600 10.5px/1 "SF Mono", Menlo, monospace; letter-spacing: .16em;
+    color: #22d3ee; background: rgba(34,211,238,.10); border: 1px solid rgba(34,211,238,.35);
+    padding: 6px 10px; border-radius: 999px; margin-bottom: 10px;
+  }
+  h1 { font-size: 25px; font-weight: 700; letter-spacing: .01em; }
+  h1 em { font-style: normal; background: linear-gradient(90deg,#22d3ee,#a78bfa); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .meta { font: 11.5px/1.5 "SF Mono", Menlo, monospace; color: #7c8aa5; text-align: right; }
+
+  .cols-head { display: grid; grid-template-columns: 88px 1fr 214px 1fr; gap: 12px; margin-bottom: 8px; }
+  .cols-head .h { font-size: 11.5px; letter-spacing: .12em; color: #8b9ab5; text-transform: uppercase; }
+  .cols-head .h.c { text-align: center; }
+
+  .lane { display: grid; grid-template-columns: 88px 1fr 214px 1fr; gap: 12px; align-items: center; margin-bottom: 10px; }
+  .lane-label { display: flex; flex-direction: column; gap: 2px; }
+  .lane-label b { font: 700 12px/1 "SF Mono", Menlo, monospace; color: #22d3ee; }
+  .lane-label span { font-size: 12px; color: #94a3b8; }
+
+  .side { display: flex; align-items: center; gap: 6px; }
+  .box {
+    flex: 1; min-width: 0; padding: 9px 10px 8px; border-radius: 11px;
+    background: rgba(255,255,255,.045); border: 1px solid rgba(255,255,255,.11);
+  }
+  .box b { display: block; font: 600 12px/1.3 "SF Mono", Menlo, monospace; color: #e6edf7; word-break: break-word; }
+  .box span { display: block; font-size: 10.5px; line-height: 1.4; color: #8b9ab5; margin-top: 2px; }
+  .box.hl { border-color: rgba(34,211,238,.45); background: rgba(34,211,238,.09); }
+  .box.vio { border-color: rgba(167,139,250,.45); background: rgba(167,139,250,.09); }
+  .box.grn { border-color: rgba(52,211,153,.42); background: rgba(52,211,153,.08); }
+  .arr { flex: 0 0 auto; color: #5b6b86; font: 700 15px/1 "SF Mono", Menlo, monospace; }
+
+  .wire { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }
+  .wire .w {
+    border-radius: 10px; padding: 7px 10px; text-align: center;
+    background: linear-gradient(90deg, rgba(34,211,238,.10), rgba(167,139,250,.12));
+    border: 1px solid rgba(255,255,255,.14);
+  }
+  .wire .w b { display: block; font: 700 12px/1.3 "SF Mono", Menlo, monospace; color: #cfe4ff; }
+  .wire .w span { display: block; font-size: 10px; color: #8b9ab5; margin-top: 1px; }
+
+  footer { margin-top: auto; display: flex; gap: 10px; align-items: center; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.07); }
+  footer .k { font: 600 10.5px/1 "SF Mono", Menlo, monospace; color: #22d3ee; border: 1px solid rgba(34,211,238,.3); padding: 5px 8px; border-radius: 6px; background: rgba(34,211,238,.07); }
+  footer .t { font-size: 11.5px; color: #7c8aa5; }
+</style>
+</head>
+<body>
+  <div class="canvas">
+    <header>
+      <div>
+        <div class="pill">ARCHITECTURE</div>
+        <h1>一根线 / 一个 Wi-Fi，<em>四路通道</em></h1>
+      </div>
+      <div class="meta">SwLink protocol v01<br>USB 16C0:27DA · TCP 12345 / 12347 · UDP 12346</div>
+    </header>
+
+    <div class="cols-head">
+      <div class="h">lane</div>
+      <div class="h">Switch · Atmosphere sysmodule</div>
+      <div class="h c">transport</div>
+      <div class="h">macOS · swlink-cli / SwLink.app</div>
+    </div>
+
+    <!-- 01 streaming -->
+    <div class="lane">
+      <div class="lane-label"><b>01</b><span>串流</span></div>
+      <div class="side">
+        <div class="box hl"><b>grc:d</b><span>系统录屏 720p30</span></div>
+        <div class="arr">→</div>
+        <div class="box hl"><b>capture.c</b><span>H.264 + PCM 48k</span></div>
+        <div class="arr">→</div>
+        <div class="box hl"><b>stream_server</b><span>握手 · 18B 头 + 负载</span></div>
+      </div>
+      <div class="wire">
+        <div class="w"><b>USB 接口 0</b><span>独占 · 低延迟</span></div>
+        <div class="w"><b>Wi-Fi TCP 12345</b><span>5GHz · 4–10 Mbps</span></div>
+      </div>
+      <div class="side">
+        <div class="box hl"><b>stream_client</b><span>拆包线程</span></div>
+        <div class="arr">→</div>
+        <div class="box hl"><b>h264_decoder</b><span>FFmpeg YUV420P</span></div>
+        <div class="arr">→</div>
+        <div class="box hl"><b>SDL2 / watch</b><span>播放 / JPEG 帧</span></div>
+      </div>
+    </div>
+
+    <!-- 02 files -->
+    <div class="lane">
+      <div class="lane-label"><b>02</b><span>文件</span></div>
+      <div class="side">
+        <div class="box"><b>libnx fs</b><span>SD 卡 · 原生 IPC</span></div>
+        <div class="arr">⇄</div>
+        <div class="box"><b>file_server.c</b><span>9 条文件命令</span></div>
+      </div>
+      <div class="wire">
+        <div class="w"><b>USB 接口 1</b><span>批量传输更快</span></div>
+        <div class="w"><b>Wi-Fi TCP 12347</b><span>独立通道 · 不占串流</span></div>
+      </div>
+      <div class="side">
+        <div class="box"><b>file_client</b><span>9 条文件命令</span></div>
+        <div class="arr">→</div>
+        <div class="box"><b>CLI / App</b><span>ls get put rm df …</span></div>
+      </div>
+    </div>
+
+    <!-- 03 automation -->
+    <div class="lane">
+      <div class="lane-label"><b>03</b><span>自动化</span></div>
+      <div class="side">
+        <div class="box grn"><b>hiddbg</b><span>系统 HID · 前台应用</span></div>
+        <div class="arr">⇄</div>
+        <div class="box grn"><b>file_server.c</b><span>key · state · touch · 看门狗</span></div>
+      </div>
+      <div class="wire">
+        <div class="w"><b>USB 接口 1</b><span>与文件共用</span></div>
+        <div class="w"><b>Wi-Fi TCP 12347</b><span>不打断串流</span></div>
+      </div>
+      <div class="side">
+        <div class="box grn"><b>serve</b><span>常驻 · Unix socket</span></div>
+        <div class="arr">→</div>
+        <div class="box grn"><b>cli.cpp</b><span>key / state / touch / act</span></div>
+      </div>
+    </div>
+
+    <!-- 04 discovery -->
+    <div class="lane">
+      <div class="lane-label"><b>04</b><span>发现</span></div>
+      <div class="side">
+        <div class="box vio"><b>net_server.c</b><span>TCP 监听 · 自动退避重建</span></div>
+      </div>
+      <div class="wire">
+        <div class="w"><b>UDP 12346</b><span>局域网广播应答</span></div>
+      </div>
+      <div class="side">
+        <div class="box vio"><b>net_link</b><span>自动发现设备</span></div>
+        <div class="arr">→</div>
+        <div class="box vio"><b>--host &lt;IP&gt;</b><span>或手填 IP</span></div>
+      </div>
+    </div>
+
+    <footer>
+      <div class="k">单客户端</div>
+      <div class="t">USB 接口独占 · Wi-Fi 串流 12345 单连接 · 文件通道 12347 可并行</div>
+      <div style="flex:1"></div>
+      <div class="t">SwLink · Switch ⇄ macOS</div>
+    </footer>
+  </div>
+</body>
+</html>
